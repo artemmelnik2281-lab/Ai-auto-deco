@@ -282,6 +282,7 @@ size_t applyBackground(EditorUI* ui, deco::BgType type, deco::Style const& palet
     if (flag("paint-bg")) {
         setChannel(lel, 1000, palette.bg, false, 1.f);
         setChannel(lel, 1001, palette.ground, false, 1.f);
+        setChannel(lel, 1002, palette.edge, true, 1.f);
     }
     refreshColours(lel);
 
@@ -308,7 +309,6 @@ void applyStyle(EditorUI* ui, deco::Style const& style, unsigned seed) {
     setChannel(lel, ch + deco::Glow, style.glow, true, .2f);
     setChannel(lel, ch + deco::Shade, deco::shadeOf(style.fill), false, 1.f);
     setChannel(lel, ch + deco::Light, deco::lightOf(style.detail), false, 1.f);
-    if (flag("paint-bg")) setChannel(lel, 1002, style.edge, true, 1.f);
     refreshColours(lel);
 
     deco::Options opt{detailLevel(), flag("deco-spikes"), flag("deco-saws")};
@@ -318,8 +318,7 @@ void applyStyle(EditorUI* ui, deco::Style const& style, unsigned seed) {
     for (size_t i = 0; i < layout.boxes.size(); ++i)
         if (layout.boxes[i].hide && res.covered[i]) layout.objects[i]->m_isHide = true;
 
-    size_t total = placed.objects;
-    if (flag("auto-bg")) total += applyBackground(ui, style.back, style, style.density, seed);
+    size_t const total = placed.objects;
 
     auto msg = fmt::format("{}: {} objects{}{}", style.name, total,
                            res.truncated ? " (limit! select a smaller part)" : "",
@@ -643,8 +642,7 @@ protected:
         toggle(menu, page, "Invisible saws", "invisible-saws", {40, 130});
         toggle(menu, page, "Spike deco", "deco-spikes", {230, 190});
         toggle(menu, page, "Saw deco", "deco-saws", {230, 160});
-        toggle(menu, page, "Background with deco", "auto-bg", {230, 130});
-        toggle(menu, page, "BG and ground colors", "paint-bg", {230, 100});
+        toggle(menu, page, "BG and ground colors", "paint-bg", {230, 130});
         m_sawName = label(page, "", {110, 100}, .3f);
         arrow(menu, {42, 100}, false, menu_selector(DecoPopup::onSmallerSaw));
         arrow(menu, {180, 100}, true, menu_selector(DecoPopup::onBiggerSaw));
