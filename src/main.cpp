@@ -4,6 +4,8 @@
 #include <Geode/utils/web.hpp>
 #include <Geode/utils/async.hpp>
 #include <algorithm>
+#include <map>
+#include <unordered_set>
 #include <chrono>
 #include <cmath>
 #include <ctime>
@@ -17,6 +19,8 @@ using namespace geode::prelude;
 namespace {
 
 constexpr int DECO_OBJECT = 211; // plain 30x30 colour square
+constexpr int ROTATE_TRIGGER = 1346;
+constexpr float GROUND = 90.f; // level strings store y without the ground height
 
 int intSetting(char const* key) { return static_cast<int>(Mod::get()->getSettingValue<int64_t>(key)); }
 int decoLayer() { return intSetting("deco-layer"); }
@@ -24,11 +28,12 @@ int bgLayer() { return intSetting("bg-layer"); }
 int decoChannel() { return intSetting("base-channel"); }               // 6 channels
 int bgChannel() { return intSetting("base-channel") + deco::SlotCount; } // 4 channels
 
-bool flag(char const* key) { return Mod::get()->getSavedValue<bool>(key, std::string(key) != "hide-saws"); }
+bool flag(char const* key) { return Mod::get()->getSavedValue<bool>(key, true); }
+int sawSize() { return std::clamp(static_cast<int>(Mod::get()->getSavedValue<int64_t>("saw-size", 100)), 50, 150); }
 int detailLevel() { return std::clamp(static_cast<int>(Mod::get()->getSavedValue<int64_t>("detail", 3)), 1, 3); }
 
 bool isDecoOn(GameObject* obj, int layer) {
-    return obj->m_objectID == DECO_OBJECT && obj->m_editorLayer == layer;
+    return (obj->m_objectID == DECO_OBJECT || obj->m_objectID == ROTATE_TRIGGER) && obj->m_editorLayer == layer;
 }
 bool isOurs(GameObject* obj) { return isDecoOn(obj, decoLayer()) || isDecoOn(obj, bgLayer()); }
 
@@ -68,13 +73,24 @@ Layout readLayout(EditorUI* ui) {
         if (obj->m_objectType == GameObjectType::Solid) {
             CCRect r = obj->getObjectRect();
             box = {r.getMidX(), r.getMidY(), r.size.width, r.size.height, deco::Kind::Block};
+        } else if (obj->m_objectType == GameObjectType::Slope) {
+            CCRect r = obj->getObjectRect();
+            box = {r.getMidX(), r.getMidY(), r.size.width, r.size.height, deco::Kind::Slope};
+            box.rot = obj->getRotation();
+            box.flipX = obj->m_isFlipX;
+            box.flipY = obj->m_isFlipY;
+            // the rect is already rotated, the generator wants the unrotated size
+            if (std::abs(static_cast<int>(std::lround(box.rot))) % 180 == 90) std::swap(box.w, box.h);
         } else if (obj->m_objectType == GameObjectType::Hazard ||
                    obj->m_objectType == GameObjectType::AnimatedHazard) {
-            float w = obj->getContentSize().width * std::abs(obj->getScaleX());
-            float h = obj->getContentSize().height * std::abs(obj->getScaleY());
+            float sx = std::abs(obj->getScaleX()), sy = std::abs(obj->getScaleY());
+            float w = obj->getContentSize().width * sx;
+            float h = obj->getContentSize().height * sy;
             if (obj->m_objectType == GameObjectType::Hazard && obj->m_objectRadius > 0.f) {
                 box.kind = deco::Kind::Saw;
-                box.w = box.h = std::clamp(std::max(w, h), 10.f, 300.f);
+                // the sprite has empty borders, the hitbox radius follows the real size better
+                float visible = std::min(std::max(w, h), obj->m_objectRadius * std::max(sx, sy) * 2.4f);
+                box.w = box.h = std::clamp(visible * sawSize() / 100.f, 8.f, 400.f);
             } else if (isSpikeId(obj->m_objectID)) {
                 box.kind = deco::Kind::Spike;
                 box.w = w;
@@ -82,11 +98,11 @@ Layout readLayout(EditorUI* ui) {
                 box.rot = obj->getRotation();
                 box.flipY = obj->m_isFlipY;
             }
-        } else continue; // orbs, portals, triggers, slopes stay untouched
+        } else continue; // orbs, portals and triggers stay untouched
 
-        bool wantHide = (box.kind == deco::Kind::Block && flag("hide-blocks")) ||
+        bool wantHide = ((box.kind == deco::Kind::Block || box.kind == deco::Kind::Slope) && flag("hide-blocks")) ||
                         (box.kind == deco::Kind::Spike && flag("hide-spikes") && flag("deco-spikes")) ||
-                        (box.kind == deco::Kind::Saw && flag("hide-saws") && flag("deco-saws"));
+                        (box.kind == deco::Kind::Saw && flag("invisible-saws") && flag("deco-saws"));
         box.hide = wantHide && !obj->m_isHide; // leave objects the user hid alone
 
         layout.boxes.push_back(box);
@@ -108,12 +124,25 @@ int clearLayer(EditorUI* ui, Area area, int layer) {
                 break;
             }
 
-    std::vector<GameObject*> doomed;
+    std::vector<GameObject*> doomed, triggers;
     std::vector<CCPoint> markers;
+    std::unordered_set<int> groups;
     for (auto obj : CCArrayExt<GameObject*>(ui->m_editorLayer->m_objects)) {
-        if (!obj || !isDecoOn(obj, layer) || !area.has(obj->getPositionX())) continue;
+        if (!obj || !isDecoOn(obj, layer)) continue;
+        if (obj->m_objectID == ROTATE_TRIGGER) {
+            triggers.push_back(obj);
+            continue;
+        }
+        if (!area.has(obj->getPositionX())) continue;
         doomed.push_back(obj);
+        if (obj->m_groups)
+            for (int i = 0; i < obj->m_groupCount; ++i) groups.insert((*obj->m_groups)[i]);
         if (obj->m_zOrder == deco::MARKER) markers.push_back(obj->getPosition());
+    }
+    bool everything = area.minX < -1e8f;
+    for (auto obj : triggers) {
+        auto trigger = typeinfo_cast<EffectGameObject*>(obj);
+        if (everything || (trigger && groups.count(trigger->m_targetGroupID))) doomed.push_back(obj);
     }
 
     if (!markers.empty()) {
@@ -156,18 +185,71 @@ void refreshColours(LevelEditorLayer* lel) {
     lel->updateBlendValues();
 }
 
-void place(EditorUI* ui, std::vector<deco::Piece> const& pieces, int editorLayer, int channel) {
+// every group that an object is in, or that a trigger points at
+std::vector<bool> usedGroups(LevelEditorLayer* lel) {
+    std::vector<bool> used(10000, false);
+    auto mark = [&](int g) {
+        if (g > 0 && g < 10000) used[g] = true;
+    };
+    for (auto obj : CCArrayExt<GameObject*>(lel->m_objects)) {
+        if (!obj) continue;
+        if (obj->m_groups)
+            for (int i = 0; i < obj->m_groupCount; ++i) mark((*obj->m_groups)[i]);
+        if (auto trigger = typeinfo_cast<EffectGameObject*>(obj)) {
+            mark(trigger->m_targetGroupID);
+            mark(trigger->m_centerGroupID);
+        }
+    }
+    return used;
+}
+
+struct Placed {
+    size_t objects = 0;
+    int spinning = 0;
+    int still = 0; // saws left static because no group was free
+};
+
+Placed place(EditorUI* ui, std::vector<deco::Piece> const& pieces, int editorLayer, int channel) {
+    Placed result;
+    std::vector<bool> used;
+    int next = 1;
+    auto freeGroup = [&]() {
+        while (next < 10000 && used[next]) ++next;
+        return next < 10000 ? next++ : 0;
+    };
+
+    // one group for the rotating pieces and one for the centre of each saw
+    std::map<int, std::pair<int, int>> saws;
+    for (auto const& p : pieces) {
+        if (p.spin < 0 || !p.pivot) continue;
+        if (used.empty()) used = usedGroups(ui->m_editorLayer);
+        int ring = freeGroup(), centre = freeGroup();
+        if (ring && centre) saws[p.spin] = {ring, centre};
+        else ++result.still;
+    }
+
     std::string data;
-    data.reserve(pieces.size() * 95);
+    data.reserve(pieces.size() * 100);
     for (auto const& p : pieces) {
         data += fmt::format(
-            "1,{},2,{:.2f},3,{:.2f},6,{:.1f},20,{},21,{},24,{},25,{},121,1,128,{:.3f},129,{:.3f};",
-            DECO_OBJECT, p.x, p.y, p.rot, editorLayer, channel + p.slot, p.zLayer, p.zOrder,
+            "1,{},2,{:.2f},3,{:.2f},6,{:.1f},20,{},21,{},24,{},25,{},121,1,128,{:.3f},129,{:.3f}",
+            DECO_OBJECT, p.x, p.y - GROUND, p.rot, editorLayer, channel + p.slot, p.zLayer, p.zOrder,
             p.w / 30.f, p.h / 30.f
         );
+        auto saw = saws.find(p.spin);
+        if (saw != saws.end()) data += fmt::format(",57,{}", p.pivot ? saw->second.second : saw->second.first);
+        data += ';';
+    }
+    // rotate triggers at the level start: one turn per second for ten minutes
+    for (auto const& [box, ids] : saws) {
+        data += fmt::format("1,{},2,0,3,{},20,{},36,1,51,{},71,{},10,600,68,0,69,600,30,0;",
+                            ROTATE_TRIGGER, 450 + 30 * (result.spinning % 40), editorLayer, ids.first, ids.second);
+        ++result.spinning;
     }
     if (!data.empty()) ui->m_editorLayer->createObjectsFromString(data, true, false);
     ui->updateButtons();
+    result.objects = pieces.size() + saws.size();
+    return result;
 }
 
 unsigned newSeed() {
@@ -179,7 +261,7 @@ size_t applyBackground(EditorUI* ui, deco::BgType type, deco::Style const& palet
     auto layout = readLayout(ui);
     clearLayer(ui, layout.area, bgLayer());
 
-    float minX = 0.f, maxX = 1500.f, minY = 0.f;
+    float minX = 0.f, maxX = 1500.f, minY = GROUND;
     if (!layout.boxes.empty()) {
         minX = 1e9f;
         maxX = -1e9f;
@@ -203,7 +285,7 @@ size_t applyBackground(EditorUI* ui, deco::BgType type, deco::Style const& palet
     }
     refreshColours(lel);
 
-    auto res = deco::generateBackground(type, minX, maxX, std::max(minY, 0.f), density, seed,
+    auto res = deco::generateBackground(type, minX, maxX, std::max(minY, GROUND), density, seed,
                                         static_cast<size_t>(intSetting("object-limit")));
     place(ui, res.pieces, bgLayer(), ch);
     return res.pieces.size();
@@ -231,16 +313,17 @@ void applyStyle(EditorUI* ui, deco::Style const& style, unsigned seed) {
 
     deco::Options opt{detailLevel(), flag("deco-spikes"), flag("deco-saws")};
     auto res = deco::generate(layout.boxes, style, opt, seed, static_cast<size_t>(intSetting("object-limit")));
-    place(ui, res.pieces, decoLayer(), ch);
+    auto placed = place(ui, res.pieces, decoLayer(), ch);
 
     for (size_t i = 0; i < layout.boxes.size(); ++i)
         if (layout.boxes[i].hide && res.covered[i]) layout.objects[i]->m_isHide = true;
 
-    size_t total = res.pieces.size();
+    size_t total = placed.objects;
     if (flag("auto-bg")) total += applyBackground(ui, style.back, style, style.density, seed);
 
-    auto msg = fmt::format("{}: {} objects{}", style.name, total,
-                           res.truncated ? " (limit! select a smaller part)" : "");
+    auto msg = fmt::format("{}: {} objects{}{}", style.name, total,
+                           res.truncated ? " (limit! select a smaller part)" : "",
+                           placed.still ? " (no free groups for some saws)" : "");
     Notification::create(msg, res.truncated ? NotificationIcon::Warning : NotificationIcon::Success)->show();
 }
 
@@ -293,9 +376,10 @@ std::vector<deco::Box> sampleLayout() {
     block(4, 2);
     block(7, 2);
     block(8, 2);
+    boxes.push_back({165, 45, 30, 30, deco::Kind::Slope, 0, false, true, true});
     boxes.push_back({45, 45, 30, 30, deco::Kind::Spike, 0, false, flag("hide-spikes")});
-    boxes.push_back({195, 45, 30, 30, deco::Kind::Spike, 0, false, flag("hide-spikes")});
-    boxes.push_back({270, 48, 36, 36, deco::Kind::Saw, 0, false, flag("hide-saws")});
+    boxes.push_back({210, 45, 30, 30, deco::Kind::Spike, 0, false, flag("hide-spikes")});
+    boxes.push_back({270, 48, 36, 36, deco::Kind::Saw, 0, false, flag("invisible-saws")});
     return boxes;
 }
 
@@ -411,6 +495,7 @@ protected:
     CCLabelBMFont* m_paletteName = nullptr;
     CCLabelBMFont* m_densityName = nullptr;
     CCLabelBMFont* m_detailName = nullptr;
+    CCLabelBMFont* m_sawName = nullptr;
     CCLabelBMFont* m_status = nullptr;
     CCDrawNode* m_preview = nullptr;
     CCDrawNode* m_bgPreview = nullptr;
@@ -555,12 +640,14 @@ protected:
         menu = m_menus[TabOptions];
         toggle(menu, page, "Invisible blocks", "hide-blocks", {40, 190});
         toggle(menu, page, "Invisible spikes", "hide-spikes", {40, 160});
-        toggle(menu, page, "Invisible saws", "hide-saws", {40, 130});
+        toggle(menu, page, "Invisible saws", "invisible-saws", {40, 130});
         toggle(menu, page, "Spike deco", "deco-spikes", {230, 190});
         toggle(menu, page, "Saw deco", "deco-saws", {230, 160});
         toggle(menu, page, "Background with deco", "auto-bg", {230, 130});
         toggle(menu, page, "BG and ground colors", "paint-bg", {230, 100});
-        label(page, "(saws stop spinning)", {110, 112}, .25f)->setOpacity(150);
+        m_sawName = label(page, "", {110, 100}, .3f);
+        arrow(menu, {42, 100}, false, menu_selector(DecoPopup::onSmallerSaw));
+        arrow(menu, {180, 100}, true, menu_selector(DecoPopup::onBiggerSaw));
         m_detailName = label(page, "", {210, 67}, .45f);
         arrow(menu, {115, 67}, false, menu_selector(DecoPopup::onLessDetail));
         arrow(menu, {305, 67}, true, menu_selector(DecoPopup::onMoreDetail));
@@ -598,6 +685,8 @@ protected:
         m_paletteName->setString(fmt::format("Colors: {}", palette.name).c_str());
         m_densityName->setString(fmt::format("Density {}", s_density).c_str());
         paintPreview(m_bgPreview, palette, bg, s_density / 10.f, false);
+
+        m_sawName->setString(fmt::format("Saw size {}%", sawSize()).c_str());
 
         char const* levels[] = {"Low", "Medium", "High"};
         m_detailName->setString(fmt::format("Detail: {}", levels[detailLevel() - 1]).c_str());
@@ -653,6 +742,13 @@ protected:
         Mod::get()->setSavedValue<int64_t>("detail", std::clamp(detailLevel() + d, 1, 3));
         refresh();
     }
+
+    void stepSaw(int d) {
+        Mod::get()->setSavedValue<int64_t>("saw-size", std::clamp(sawSize() + d, 50, 150));
+        refresh(false);
+    }
+    void onSmallerSaw(CCObject*) { stepSaw(-5); }
+    void onBiggerSaw(CCObject*) { stepSaw(5); }
 
     void onPrevStyle(CCObject*) { stepStyle(-1); }
     void onNextStyle(CCObject*) { stepStyle(1); }

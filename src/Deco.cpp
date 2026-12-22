@@ -1,6 +1,7 @@
 #include "Deco.hpp"
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <random>
 #include <unordered_map>
 
@@ -97,8 +98,11 @@ struct Grid {
     static long long key(int x, int y) { return (static_cast<long long>(x) << 32) ^ static_cast<unsigned>(y); }
     static int cell(float v) { return int(std::floor(v / 30.f)); }
     void add(Box const& b) {
-        int x0 = cell(b.x - b.w / 2), x1 = std::min(cell(b.x + b.w / 2), x0 + 200);
-        int y0 = cell(b.y - b.h / 2), y1 = std::min(cell(b.y + b.h / 2), y0 + 200);
+        // rotated slopes may swap width and height, so use the larger one
+        float hw = b.w / 2, hh = b.h / 2;
+        if (b.kind == Kind::Slope) hw = hh = std::max(b.w, b.h) / 2;
+        int x0 = cell(b.x - hw), x1 = std::min(cell(b.x + hw), x0 + 200);
+        int y0 = cell(b.y - hh), y1 = std::min(cell(b.y + hh), y0 + 200);
         for (int x = x0; x <= x1; ++x)
             for (int y = y0; y <= y1; ++y) cells[key(x, y)].push_back(&b);
     }
@@ -106,7 +110,19 @@ struct Grid {
         auto it = cells.find(key(cell(x), cell(y)));
         if (it == cells.end()) return false;
         for (auto b : it->second)
-            if (std::fabs(x - b->x) < b->w / 2 && std::fabs(y - b->y) < b->h / 2) return true;
+        {
+            if (b->kind != Kind::Slope) {
+                if (std::fabs(x - b->x) < b->w / 2 && std::fabs(y - b->y) < b->h / 2) return true;
+                continue;
+            }
+            // back into the slope's own frame
+            float a = b->rot * PI / 180.f, c = std::cos(a), s = std::sin(a);
+            float wx = x - b->x, wy = y - b->y;
+            float dx = wx * c - wy * s, dy = wx * s + wy * c;
+            if (b->flipX) dx = -dx;
+            if (b->flipY) dy = -dy;
+            if (std::fabs(dx) < b->w / 2 && std::fabs(dy) < b->h / 2 && dy / b->h < dx / b->w) return true;
+        }
         return false;
     }
 };
@@ -121,7 +137,7 @@ struct Out {
     }
     // round-ish shape out of rotated squares
     void disc(float x, float y, float r, int slot, int z, int order) {
-        for (int i = 0; i < 3; ++i) add(x, y, r * 1.75f, r * 1.75f, slot, z, order, i * 30.f);
+        for (int i = 0; i < 3; ++i) add(x, y, r * 1.55f, r * 1.55f, slot, z, order, i * 30.f);
     }
 };
 
@@ -187,48 +203,105 @@ void drawSpike(Out& out, Box const& b, Style const& s, int detail, int z) {
     if (detail > 1) l.add(0, h / 2, lw * 1.8f, lw * 1.8f, Light, 21, 45);
 }
 
+// everything stays inside radius r, so the deco is exactly as big as the saw
 void drawSaw(Out& out, Box const& b, Style const& s, int detail, int z) {
     float x = b.x, y = b.y, r = std::max(b.w, b.h) / 2;
-    auto ring = [&](float radius, int slot, int order) { out.disc(x, y, radius, slot, z, order); };
-    auto sq = [&](float side, int slot, int order, float rot) { out.add(x, y, side, side, slot, z, order, rot); };
+    auto ring = [&](float radius, int slot, int order) { out.disc(x, y, radius * .92f, slot, z, order); };
+    auto bar = [&](float w, float h, int slot, int order, float rot) { out.add(x, y, w, h, slot, z, order, rot); };
+    auto dot = [&](float angle, float dist, float size, int slot, int order) {
+        float a = angle * PI / 180.f;
+        out.add(x + std::cos(a) * dist, y - std::sin(a) * dist, size, size, slot, z, order, angle + 45);
+    };
     switch (s.saw) {
         case SawType::Star:
-            for (int i = 0; i < 4; ++i) sq(r * 1.42f, Edge, 11, i * 22.5f);
+            for (int i = 0; i < 4; ++i) bar(r * 1.4f, r * 1.4f, Edge, 11, i * 22.5f);
             ring(r * .82f, Fill, 12);
-            ring(r * .55f, Detail, 13);
-            ring(r * .36f, Shade, 14);
+            for (int i = 0; i < 4; ++i) bar(r * 1.5f, r * .13f, Detail, 13, i * 45.f);
+            ring(r * .52f, Shade, 14);
+            ring(r * .34f, Detail, 15);
             break;
         case SawType::Gear:
-            for (int i = 0; i < 4; ++i) out.add(x, y, r * 2.05f, r * .3f, Edge, z, 11, i * 45.f);
+            for (int i = 0; i < 4; ++i) bar(r * 1.97f, r * .28f, Edge, 11, i * 45.f);
             ring(r * .82f, Edge, 12);
-            ring(r * .72f, Fill, 13);
-            for (int i = 0; i < 2; ++i) out.add(x, y, r * 1.3f, r * .16f, Detail, z, 14, i * 90.f + 22.5f);
-            ring(r * .3f, Shade, 15);
+            ring(r * .7f, Fill, 13);
+            for (int i = 0; i < 3; ++i) bar(r * 1.25f, r * .15f, Detail, 14, i * 60.f);
+            ring(r * .34f, Shade, 15);
             break;
         case SawType::Rings:
-            ring(r, Edge, 11);
-            ring(r * .86f, Shade, 12);
-            ring(r * .66f, Detail, 13);
-            ring(r * .5f, Fill, 14);
-            ring(r * .28f, Light, 15);
+            for (int i = 0; i < 6; ++i) dot(i * 60.f, r * .84f, r * .22f, Edge, 11);
+            ring(r * .9f, Edge, 11);
+            ring(r * .78f, Shade, 12);
+            ring(r * .62f, Detail, 13);
+            ring(r * .48f, Fill, 14);
+            for (int i = 0; i < 3; ++i) bar(r * .9f, r * .12f, Light, 15, i * 60.f);
             break;
-        case SawType::Shuriken:
-            for (int i = 0; i < 4; ++i) {
-                float a = i * 45.f;
-                out.add(x, y, r * 2.1f, r * (i % 2 ? .1f : .22f), Edge, z, 11, a);
-            }
-            ring(r * .7f, Edge, 12);
-            ring(r * .58f, Fill, 13);
-            sq(r * .6f, Detail, 14, 45);
+        default: // Shuriken
+            for (int i = 0; i < 4; ++i) bar(r * 1.98f, r * (i % 2 ? .1f : .2f), Edge, 11, i * 45.f);
+            ring(r * .68f, Edge, 12);
+            ring(r * .56f, Fill, 13);
+            bar(r * .66f, r * .66f, Detail, 14, 45);
+            bar(r * .66f, r * .66f, Shade, 14, 0);
             break;
-        default: break;
     }
-    sq(r * .22f, Light, 16, 45);
+    bar(r * .22f, r * .22f, Light, 16, 45);
     if (detail > 1)
-        for (int i = 0; i < 4; ++i) {
-            float a = (i * 90 + 45) * PI / 180.f;
-            out.add(x + std::cos(a) * r * .46f, y + std::sin(a) * r * .46f, r * .12f, r * .12f, Light, z, 16, 45);
-        }
+        for (int i = 0; i < 6; ++i) dot(i * 60.f + 30, r * .44f, r * .11f, Light, 17);
+}
+
+// local point of a slope (triangle with the right angle at bottom right) in world space
+struct Point { float x, y; };
+Point slopePoint(Box const& b, float dx, float dy) {
+    if (b.flipX) dx = -dx;
+    if (b.flipY) dy = -dy;
+    float a = b.rot * PI / 180.f, c = std::cos(a), s = std::sin(a);
+    return {b.x + dx * c + dy * s, b.y - dx * s + dy * c};
+}
+
+void drawSlope(Out& out, Box const& b, Style const& s, int detail) {
+    float w = b.w, h = b.h, len = std::hypot(w, h);
+    float height = w * h / len; // distance from the long side to the right angle
+    float lw = std::clamp(s.lineWidth, .75f, 4.f);
+    int n = std::clamp(int(std::max(w, h) / 2.5f), 8, 32);
+
+    // a rectangle given in the triangle's frame, mirrored and rotated with it
+    auto put = [&](float dx, float dy, float pw, float ph, int slot, int order, float angle, int z) {
+        float dir = angle * PI / 180.f;
+        float vx = std::cos(dir) * (b.flipX ? -1 : 1), vy = std::sin(dir) * (b.flipY ? -1 : 1);
+        float world = std::atan2(vy, vx) * 180.f / PI; // counter-clockwise
+        auto p = slopePoint(b, dx, dy);
+        out.add(p.x, p.y, pw, ph, slot, z, order, b.rot - world);
+    };
+    float diag = std::atan2(h, w) * 180.f / PI;
+    // segment parallel to the long side, f = 0 on the side and 1 at the right angle
+    auto parallel = [&](float f, float thick, int slot, int order, int z, float part = 1.f) {
+        put(f * w / 2, -f * h / 2, len * (1 - f) * part, thick, slot, order, diag, z);
+    };
+
+    // staircase fill that stays under the long side, plus a band that closes the steps
+    for (int i = 0; i < n; ++i) {
+        float t = float(i + 1) / n, width = w * (1 - t);
+        if (width > .2f) put(w / 2 - width / 2, -h / 2 + (i + .5f) * h / n, width, h / n + .3f, Fill, -80, 0, T1);
+    }
+    float step = (h / n) * w / len;
+    parallel((step / 2 + .3f) / height, step + 1.2f, Fill, -79, T1, .95f);
+
+    parallel(.2f, height * .09f, Detail, 3, T1);
+    parallel(.36f, height * .07f, Shade, 3, T1);
+    parallel(.5f, height * .08f, Detail, 4, T1);
+    if (detail > 1) {
+        parallel(.13f, .9f, Light, 5, T1);
+        parallel(.65f, height * .06f, Shade, 4, T1);
+        put(w * .28f, -h * .28f, std::min(w, h) * .16f, std::min(w, h) * .16f, Detail, 6, 45, T1);
+    }
+    if (detail > 2)
+        for (int i = 1; i <= 3; ++i)
+            put(w / 2 - 3, -h / 2 + i * h * .22f, 1.8f, 1.8f, Light, 8, 45, T1);
+
+    if (s.edgeType != EdgeType::None) {
+        parallel(lw / 2 / height, lw, Edge, 2, T2);
+        if (s.edgeType == EdgeType::Double) parallel(lw * 2.8f / height, lw * .6f, Edge, 2, T2);
+        if (s.edgeType == EdgeType::Thick) parallel(lw * 2.5f / height, lw, Light, 2, T2);
+    }
 }
 
 // inner pattern of one block
@@ -398,7 +471,7 @@ Result generate(std::vector<Box> const& layout, Style const& s, Options const& o
     Grid grid;
     float minY = 1e9f;
     for (auto const& b : layout) {
-        if (b.kind == Kind::Block) grid.add(b);
+        if (b.kind == Kind::Block || b.kind == Kind::Slope) grid.add(b);
         minY = std::min(minY, b.y - b.h / 2);
     }
     float lw = std::clamp(s.lineWidth, .75f, 5.f);
@@ -447,19 +520,27 @@ Result generate(std::vector<Box> const& layout, Style const& s, Options const& o
                     default: break;
                 }
             }
-        } else if ((b.kind == Kind::Spike && opt.spikes) || (b.kind == Kind::Saw && opt.saws)) {
+        } else if (b.kind == Kind::Slope) {
+            if (b.hide) out.add(b.x, b.y, 2, 2, Fill, T1, MARKER);
+            drawSlope(out, b, s, detail);
+        } else if (b.kind == Kind::Spike && opt.spikes) {
             // visible originals get their art behind them, hidden ones are replaced
-            int z = b.hide ? T1 : B3;
             if (b.hide) out.add(b.x, b.y, 3, 3, Fill, T1, MARKER);
-            if (b.kind == Kind::Spike) {
-                Box art = b;
-                if (!b.hide) { art.w *= 1.3f; art.h *= 1.3f; }
-                drawSpike(out, art, s, detail, z);
-            } else {
-                Box art = b;
-                if (!b.hide) { art.w *= 1.3f; art.h *= 1.3f; }
-                drawSaw(out, art, s, detail, z);
+            Box art = b;
+            if (!b.hide) { art.w *= 1.3f; art.h *= 1.3f; }
+            drawSpike(out, art, s, detail, b.hide ? T1 : B3);
+        } else if (b.kind == Kind::Saw && opt.saws) {
+            int z = b.hide ? T1 : B3;
+            out.add(b.x, b.y, 3, 3, Fill, T1, b.hide ? MARKER : -80);
+            if (res.pieces.size() > before) {
+                res.pieces.back().spin = int(i);
+                res.pieces.back().pivot = true;
             }
+            Box art = b;
+            if (!b.hide) { art.w *= 1.15f; art.h *= 1.15f; }
+            size_t first = res.pieces.size();
+            drawSaw(out, art, s, detail, z);
+            for (size_t k = first; k < res.pieces.size(); ++k) res.pieces[k].spin = int(i);
         } else continue;
         bool complete = res.pieces.size() > before && res.truncated == wasTruncated && !wasTruncated;
         res.covered[i] = complete;
@@ -472,34 +553,102 @@ Result generate(std::vector<Box> const& layout, Style const& s, Options const& o
     // pass 2: block patterns
     for (auto const& b : layout) {
         if (b.kind != Kind::Block) continue;
+        if (detail >= 3 && std::min(b.w, b.h) >= 20) {
+            // corner brackets and side ticks
+            for (int i : {-1, 1}) {
+                for (int j : {-1, 1}) {
+                    out.add(b.x + i * b.w * .32f, b.y + j * b.h * .41f, b.w * .2f, 1.2f, Light, T1, 9);
+                    out.add(b.x + i * b.w * .41f, b.y + j * b.h * .32f, 1.2f, b.h * .2f, Light, T1, 9);
+                }
+                out.add(b.x, b.y + i * b.h * .43f, b.w * .22f, 2.2f, Detail, T1, 9);
+                out.add(b.x + i * b.w * .43f, b.y, 2.2f, b.h * .22f, Detail, T1, 9);
+            }
+        }
         bool inner = !open(b, 0, 1) && !open(b, 0, -1) && !open(b, -1, 0) && !open(b, 1, 0);
         drawFill(out, b, s, detail, inner, rng);
     }
 
     // pass 3: glow around open faces and hazards
     int layers = std::clamp(s.glowLayers, 0, 4);
+
+    // neighbouring faces are joined into one strip, so there are no bright seams
+    std::map<std::pair<int, int>, std::vector<std::pair<float, float>>> runs;
     for (auto const& b : layout) {
-        if (b.kind == Kind::Block) {
-            for (auto f : faces) {
-                if (!open(b, f.nx, f.ny)) continue;
-                for (int i = 1; i <= layers; ++i) strip(b, f, -i * 2.f, i * 4.f, 1, Glow, B1, -i);
+        if (b.kind != Kind::Block) continue;
+        for (int f = 0; f < 4; ++f) {
+            float nx = faces[f].nx, ny = faces[f].ny;
+            if (!open(b, nx, ny)) continue;
+            bool flat = ny != 0;
+            float fixed = flat ? b.y + ny * b.h / 2 : b.x + nx * b.w / 2;
+            float mid = flat ? b.x : b.y, half = (flat ? b.w : b.h) / 2;
+            runs[{f, int(std::lround(fixed * 4))}].push_back({mid - half, mid + half});
+        }
+    }
+    for (auto& [key, list] : runs) {
+        int f = key.first;
+        float nx = faces[f].nx, ny = faces[f].ny, fixed = key.second / 4.f;
+        bool flat = ny != 0;
+        std::sort(list.begin(), list.end());
+        std::vector<std::pair<float, float>> merged;
+        for (auto const& seg : list) {
+            if (!merged.empty() && seg.first <= merged.back().second + .5f)
+                merged.back().second = std::max(merged.back().second, seg.second);
+            else merged.push_back(seg);
+        }
+        for (auto const& seg : merged) {
+            // is there a wall sticking out at this end? is it an outer corner?
+            auto solid = [&](float along, float out_) {
+                return flat ? grid.solidAt(along, fixed + ny * out_) : grid.solidAt(fixed + nx * out_, along);
+            };
+            bool wallA = solid(seg.first - 1, 1), wallB = solid(seg.second + 1, 1);
+            bool cornerA = !wallA && !solid(seg.first - 1, -1), cornerB = !wallB && !solid(seg.second + 1, -1);
+            for (int i = 1; i <= layers; ++i) {
+                float size = i * 3.5f, from = seg.first, to = seg.second;
+                // side strips fill inner corners once, top and bottom strips fill outer corners
+                if (!flat) {
+                    if (wallA) from += size;
+                    if (wallB) to -= size;
+                } else {
+                    if (cornerA) from -= size;
+                    if (cornerB) to += size;
+                }
+                if (to - from <= .2f) continue;
+                float along = (from + to) / 2, off = fixed + (flat ? ny : nx) * size / 2;
+                out.add(flat ? along : off, flat ? off : along, flat ? to - from : size,
+                        flat ? size : to - from, Glow, B1, -i);
+            }
+        }
+    }
+
+    for (auto const& b : layout) {
+        if (b.kind == Kind::Block) continue;
+        if (b.kind == Kind::Slope) {
+            // glow along the long side only
+            float len = std::hypot(b.w, b.h);
+            auto mid = slopePoint(b, 0, 0);
+            auto out_ = slopePoint(b, -b.h / len, b.w / len);
+            auto end = slopePoint(b, b.w / 2, b.h / 2);
+            float nx = out_.x - mid.x, ny = out_.y - mid.y;
+            if (grid.solidAt(mid.x + nx, mid.y + ny)) continue;
+            float rot = -std::atan2(end.y - mid.y, end.x - mid.x) * 180.f / PI;
+            for (int i = 1; i <= layers; ++i) {
+                float size = i * 3.5f;
+                out.add(mid.x + nx * size / 2, mid.y + ny * size / 2, len, size, Glow, B1, -i, rot);
             }
             continue;
         }
         float r = std::max(b.w, b.h);
-        switch (s.hazard) {
-            case HazardType::Aura:
-                out.disc(b.x, b.y, r * .8f, Glow, B3, -5);
-                break;
-            case HazardType::Diamond:
-                out.add(b.x, b.y, r * 1.35f, r * 1.35f, Glow, B3, -5, 45);
-                out.add(b.x, b.y, r, r, Glow, B3, -5, 45);
-                break;
-            case HazardType::Cross:
-                out.add(b.x, b.y, r * 2.f, lw, Glow, B3, -5, 45);
-                out.add(b.x, b.y, r * 2.f, lw, Glow, B3, -5, -45);
-                break;
-            default: break;
+        // one square per layer: overlapping shapes of one layer looked blotchy
+        if (s.hazard != HazardType::None && b.kind != Kind::Saw)
+            for (int i = 0; i < std::min(layers, 3); ++i) {
+                float size = r * (.75f + i * .22f);
+                out.add(b.x, b.y, size, size, Glow, B3, -5 - i, 45);
+            }
+        if (s.hazard != HazardType::None && b.kind == Kind::Saw)
+            out.disc(b.x, b.y, r * .56f, Glow, B3, -5);
+        if (s.hazard == HazardType::Cross && b.kind != Kind::Saw) {
+            out.add(b.x, b.y, r * 1.8f, lw, Glow, B3, -5, 45);
+            out.add(b.x, b.y, r * 1.8f, lw, Glow, B3, -5, -45);
         }
     }
 

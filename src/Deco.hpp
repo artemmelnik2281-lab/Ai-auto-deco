@@ -5,7 +5,7 @@
 
 namespace deco {
 
-enum class Kind { Block, Spike, Saw, Other }; // Other = any other hazard: glow only
+enum class Kind { Block, Spike, Saw, Slope, Other }; // Other = any other hazard: glow only
 
 // centre + size in GD units (30 = 1 block), rot is clockwise degrees
 struct Box {
@@ -14,10 +14,14 @@ struct Box {
     float rot = 0;
     bool flipY = false;
     bool hide = false; // the original object will be made invisible
+    bool flipX = false;
 };
 
 enum Slot { Fill = 0, Detail, Edge, Glow, Shade, Light, SlotCount };
-struct Piece { float x, y, w, h, rot; int slot; int zLayer; int zOrder; };
+struct Piece { float x, y, w, h, rot; int slot; int zLayer; int zOrder;
+    int spin = -1;       // index of the saw box this piece rotates with
+    bool pivot = false;  // the single object a saw rotates around
+};
 struct RGB { int r, g, b; };
 
 // z order of the piece that marks "the object under me was hidden by the mod"
