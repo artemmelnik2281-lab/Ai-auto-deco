@@ -1,5 +1,6 @@
 #include "Deco.hpp"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <map>
 #include <random>
@@ -89,6 +90,141 @@ Style randomStyle(unsigned seed) {
     s.lineWidth = pick(3, 5) * .5f;
     s.density = pick(4, 8) * .1f;
     return s;
+}
+
+PromptStyle promptStyle(std::string const& prompt, unsigned seed) {
+    std::vector<std::string> words;
+    std::string word;
+    for (unsigned char ch : prompt + " ") {
+        if (std::isalnum(ch)) word += char(std::tolower(ch));
+        else if (!word.empty()) { words.push_back(word); word.clear(); }
+    }
+
+    PromptStyle res{randomStyle(seed), ""};
+    Style& s = res.style;
+    auto note = [&](char const* tag) {
+        if (res.found.find(tag) != std::string::npos) return;
+        if (!res.found.empty()) res.found += ", ";
+        res.found += tag;
+    };
+    // a stem matches the beginning of a word, "=word" only the whole word
+    auto is = [](std::string const& w, std::initializer_list<char const*> stems) {
+        for (std::string stem : stems) {
+            if (stem[0] == '=') { if (w == stem.substr(1)) return true; }
+            else if (w.rfind(stem, 0) == 0) return true;
+        }
+        return false;
+    };
+
+    // 1. theme: take a whole preset as the base
+    struct Theme { char const* preset; std::initializer_list<char const*> stems; };
+    static std::initializer_list<Theme> const themes = {
+        {"Hell", {"=hell", "inferno", "demon", "=ad", "=ada", "peklo"}},
+        {"Ice", {"=ice", "=icy", "snow", "winter", "frozen", "frost", "led", "sneg", "zim", "=lid", "snig"}},
+        {"Forest", {"forest", "jungle", "nature", "=les", "=lis", "prirod", "dzhungl"}},
+        {"Space", {"space", "cosm", "kosm", "star", "zvezd"}},
+        {"City", {"city", "town", "gorod", "misto"}},
+        {"Crystal", {"crystal", "kristal", "gem"}},
+        {"Candy", {"candy", "sweet", "konfet", "slad", "cuker"}},
+        {"Matrix", {"matrix", "matric", "hack", "haker"}},
+        {"Desert", {"desert", "sand", "egypt", "pustyn", "pesok", "egip"}},
+        {"Synthwave", {"synth", "retro", "cyber", "kiber", "neonpunk"}},
+        {"Neon", {"neon"}},
+        {"Tech", {"tech", "robot", "factory", "tehno", "zavod", "mech"}},
+        {"Ocean", {"ocean", "sea", "water", "underwater", "okean", "=more", "vod", "podvod"}},
+        {"Gold", {"gold", "zolot"}},
+        {"Lava", {"lava", "magma", "volcan", "vulkan", "fire", "flame", "ogon", "ogn", "vogo"}},
+        {"Abyss", {"abyss", "deep", "bezdn", "glubin"}},
+        {"Sakura", {"sakura", "japan", "yapon"}},
+        {"Toxic", {"toxic", "poison", "acid", "toksi", "yad", "kislot"}},
+        {"Steampunk", {"steam", "gear", "steampunk", "par", "shester"}},
+        {"Galaxy", {"galax", "nebula", "galakt"}},
+        {"Vaporwave", {"vapor", "aesthetic", "estetik"}},
+        {"Blood Moon", {"blood", "krov", "horror", "scary", "uzhas", "strash"}},
+        {"Aurora", {"aurora", "sianie", "syaivo"}},
+        {"Ruins", {"ruin", "ancient", "temple", "stone", "castle", "drevn", "hram", "kamen", "zamok", "razval"}},
+        {"Circuit", {"circuit", "computer", "kompyut", "shema"}},
+        {"Sunset", {"sunset", "evening", "zakat", "vecher", "zahid"}},
+        {"Royal", {"royal", "king", "korol", "carsk"}},
+        {"Carbon", {"carbon", "karbon"}},
+        {"Cloud", {"cloud", "sky", "heaven", "oblak", "nebo", "=rai", "=ray", "hmar"}},
+        {"Cyber Rain", {"rain", "dozhd", "doshch"}},
+    };
+    bool themed = false;
+    for (auto const& w : words) {
+        for (auto const& t : themes) {
+            if (themed || !is(w, t.stems)) continue;
+            for (auto const& p : presets())
+                if (p.name == t.preset) { s = p; themed = true; note(t.preset); }
+        }
+    }
+
+    // 2. colours: the first one is for blocks, the second one for outlines and glow
+    struct Colour { char const* tag; RGB rgb; std::initializer_list<char const*> stems; };
+    static std::initializer_list<Colour> const colours = {
+        {"red", {255, 40, 40}, {"=red", "krasn", "chervon", "alyi"}},
+        {"orange", {255, 140, 20}, {"orange", "oranzh", "pomaranch"}},
+        {"yellow", {255, 220, 40}, {"yellow", "zhelt", "zhovt"}},
+        {"green", {50, 230, 80}, {"green", "zelen"}},
+        {"cyan", {30, 235, 255}, {"cyan", "turquoise", "goluboy", "goluboi", "biryuz", "blakit"}},
+        {"blue", {50, 100, 255}, {"blue", "sinii", "siniy", "=sin", "synii", "syniy"}},
+        {"purple", {165, 60, 255}, {"purple", "violet", "fiolet"}},
+        {"pink", {255, 80, 190}, {"pink", "rozov", "rozhev"}},
+        {"white", {240, 240, 250}, {"white", "bel", "bil"}},
+        {"black", {30, 30, 36}, {"black", "chern", "chorn"}},
+        {"gray", {140, 140, 150}, {"gray", "grey", "ser", "sir"}},
+        {"brown", {150, 95, 45}, {"brown", "korichn"}},
+    };
+    auto scale = [](RGB c, float k) {
+        return RGB{std::clamp(int(c.r * k), 0, 255), std::clamp(int(c.g * k), 0, 255), std::clamp(int(c.b * k), 0, 255)};
+    };
+    std::vector<RGB> picked;
+    for (auto const& w : words)
+        for (auto const& col : colours)
+            if (picked.size() < 2 && is(w, col.stems)) { picked.push_back(col.rgb); note(col.tag); }
+    if (!picked.empty()) {
+        RGB main = picked[0];
+        s.fill = scale(main, .24f); s.detail = scale(main, .6f);
+        s.bg = scale(main, .18f); s.ground = scale(main, .3f);
+        RGB accent = picked.size() > 1 ? picked[1] : main;
+        if (accent.r + accent.g + accent.b < 150) accent = {170, 170, 185}; // black outlines are invisible
+        s.edge = {(accent.r + 255) / 2, (accent.g + 255) / 2, (accent.b + 255) / 2};
+        if (picked.size() > 1) s.edge = accent;
+        s.glow = accent;
+    }
+
+    // 3. details, "no X" / "bez X" turns them off
+    auto top = [&](TopType t, char const* tag, bool off) { s.top = off ? TopType::None : t; note(tag); };
+    bool off = false;
+    for (auto const& w : words) {
+        if (is(w, {"=no", "=bez", "without"})) { off = true; continue; }
+        if (is(w, {"glow", "svechen", "svet", "siian", "=glou"})) { s.glowLayers = off ? 0 : 4; note(off ? "no glow" : "glow"); }
+        else if (is(w, {"grass", "trav"})) top(TopType::Grass, "grass", off);
+        else if (is(w, {"icicle", "sosul", "burul"})) top(TopType::Icicles, "icicles", off);
+        else if (is(w, {"chain", "cep", "lancyug"})) top(TopType::Chains, "chains", off);
+        else if (is(w, {"flower", "cvet", "kvit"})) top(TopType::Flowers, "flowers", off);
+        else if (is(w, {"pillar", "column", "kolonn"})) top(TopType::Pillars, "pillars", off);
+        else if (is(w, {"spire", "tower", "bashn", "shpil"})) top(TopType::Spires, "spires", off);
+        else if (is(w, {"brick", "kirpich", "cegl"})) { s.fillType = FillType::Bricks; note("bricks"); }
+        else if (is(w, {"mountain", "=gory", "=gor", "hory"})) { s.back = BgType::Mountains; note("mountains"); }
+        else if (is(w, {"moon", "luna", "misyac"})) { s.back = BgType::Moon; note("moon"); }
+        else if (is(w, {"pyramid", "piramid"})) { s.back = BgType::Pyramids; note("pyramids"); }
+        else if (is(w, {"bubble", "puzyr"})) { s.back = BgType::Bubbles; note("bubbles"); }
+        else if (is(w, {"wave", "voln", "hvil"})) { s.back = BgType::Waves; note("waves"); }
+        else if (is(w, {"dark", "temn", "mrachn"})) {
+            s.fill = scale(s.fill, .6f); s.detail = scale(s.detail, .7f);
+            s.bg = scale(s.bg, .5f); s.ground = scale(s.ground, .5f); note("dark");
+        } else if (is(w, {"bright", "yark", "yaskr", "light", "svetl"})) {
+            s.fill = scale(s.fill, 1.7f); s.detail = scale(s.detail, 1.4f);
+            s.bg = scale(s.bg, 1.8f); s.ground = scale(s.ground, 1.6f); note("bright");
+        } else if (is(w, {"simple", "minimal", "clean", "prost", "chist"})) {
+            s.top = TopType::None; s.glowLayers = 1; s.fillType = FillType::Inset; note("simple");
+        }
+        off = false;
+    }
+
+    s.name = res.found.empty() ? s.name : "Prompt style";
+    return res;
 }
 
 namespace {

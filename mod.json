@@ -8,7 +8,7 @@
     },
     "id": "autodeco.generator",
     "name": "Auto Deco",
-    "version": "v3.0.0",
+    "version": "v3.1.0",
     "developer": "you",
     "description": "Decorate your layout in one click: 32 styles, spike and saw deco, backgrounds, AI themes.",
     "dependencies": {

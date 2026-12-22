@@ -66,6 +66,10 @@ struct Result {
 
 std::vector<Style> const& presets();
 Style randomStyle(unsigned seed);
+
+// offline "AI": builds a style from the words of a prompt (English or translit)
+struct PromptStyle { Style style; std::string found; };
+PromptStyle promptStyle(std::string const& prompt, unsigned seed);
 RGB shadeOf(RGB c);
 RGB lightOf(RGB c);
 char const* bgName(BgType t);

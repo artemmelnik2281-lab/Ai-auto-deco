@@ -657,12 +657,13 @@ protected:
         page = m_pages[TabAI];
         menu = m_menus[TabAI];
         label(page, "Describe a theme (in English is best)", {210, 185}, .38f);
-        m_prompt = TextInput::create(360.f, "e.g. cyberpunk rain");
+        m_prompt = TextInput::create(360.f, "e.g. red hell with chains");
         m_prompt->setCommonFilter(CommonFilter::Any);
         m_prompt->setMaxCharCount(120);
         m_prompt->setPosition({210, 150});
         page->addChild(m_prompt);
-        button(menu, "AI Decorate", {210, 100}, menu_selector(DecoPopup::onAI), .75f);
+        button(menu, "Decorate (free)", {135, 100}, menu_selector(DecoPopup::onPrompt), .65f);
+        button(menu, "Claude API", {305, 100}, menu_selector(DecoPopup::onAI), .65f);
         m_status = label(page, "", {210, 62}, .35f);
         label(page, "Needs an Anthropic API key in mod settings", {210, 25}, .3f)->setOpacity(150);
 
@@ -794,6 +795,19 @@ protected:
     void onShow(CCObject*) {
         auto n = showHidden(m_ui);
         Notification::create(fmt::format("Shown {} objects", n), NotificationIcon::Success)->show();
+    }
+
+    void onPrompt(CCObject*) {
+        std::string theme = m_prompt->getString();
+        if (theme.empty()) {
+            m_status->setString("Type a prompt first");
+            return;
+        }
+        auto made = deco::promptStyle(theme, newSeed());
+        m_status->setString(made.found.empty() ? "No known words, made a random style"
+                                               : ("Understood: " + made.found).c_str());
+        m_status->limitLabelWidth(380.f, .35f, .1f);
+        applyStyle(m_ui, made.style, newSeed());
     }
 
     void onAI(CCObject*) {
