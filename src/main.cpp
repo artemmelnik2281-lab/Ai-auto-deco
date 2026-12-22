@@ -272,7 +272,7 @@ void drawPieces(CCDrawNode* node, std::vector<deco::Piece> pieces, std::function
             float dx = corners[i][0] * p.w / 2, dy = corners[i][1] * p.h / 2;
             float x = (p.x + dx * c + dy * s) * scale;
             float y = baseLine + (p.y - dx * s + dy * c) * scale;
-            v[i] = {std::clamp(x, 0.f, size.width), std::clamp(y, 0.f, size.height)};
+            v[i] = ccp(std::clamp(x, 0.f, size.width), std::clamp(y, 0.f, size.height));
         }
         float minX = std::min({v[0].x, v[1].x, v[2].x, v[3].x}), maxX = std::max({v[0].x, v[1].x, v[2].x, v[3].x});
         float minY = std::min({v[0].y, v[1].y, v[2].y, v[3].y}), maxY = std::max({v[0].y, v[1].y, v[2].y, v[3].y});
