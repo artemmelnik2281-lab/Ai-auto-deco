@@ -5,7 +5,9 @@
 #include <Geode/utils/async.hpp>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <ctime>
+#include <functional>
 #include <string>
 #include <vector>
 #include "Deco.hpp"
@@ -16,60 +18,120 @@ namespace {
 
 constexpr int DECO_OBJECT = 211; // plain 30x30 colour square
 
-int decoLayer() { return static_cast<int>(Mod::get()->getSettingValue<int64_t>("deco-layer")); }
-int baseChannel() { return static_cast<int>(Mod::get()->getSettingValue<int64_t>("base-channel")); }
+int intSetting(char const* key) { return static_cast<int>(Mod::get()->getSettingValue<int64_t>(key)); }
+int decoLayer() { return intSetting("deco-layer"); }
+int bgLayer() { return intSetting("bg-layer"); }
+int decoChannel() { return intSetting("base-channel"); }               // 6 channels
+int bgChannel() { return intSetting("base-channel") + deco::SlotCount; } // 4 channels
 
-bool isDeco(GameObject* obj) {
-    return obj->m_objectID == DECO_OBJECT && obj->m_editorLayer == decoLayer();
+bool flag(char const* key) { return Mod::get()->getSavedValue<bool>(key, std::string(key) != "hide-saws"); }
+int detailLevel() { return std::clamp(static_cast<int>(Mod::get()->getSavedValue<int64_t>("detail", 3)), 1, 3); }
+
+bool isDecoOn(GameObject* obj, int layer) {
+    return obj->m_objectID == DECO_OBJECT && obj->m_editorLayer == layer;
 }
+bool isOurs(GameObject* obj) { return isDecoOn(obj, decoLayer()) || isDecoOn(obj, bgLayer()); }
 
 struct Area {
     float minX = -1e9f, maxX = 1e9f;
     bool has(float x) const { return x >= minX && x <= maxX; }
 };
 
-// selection if there is one, otherwise the whole level
-std::vector<deco::Box> readLayout(EditorUI* ui, Area& area) {
+struct Layout {
     std::vector<deco::Box> boxes;
+    std::vector<GameObject*> objects; // same order as boxes
+    Area area;
+};
+
+bool isSpikeId(int id) {
+    switch (id) {
+        case 8: case 39: case 103: case 392: case 144: case 145: case 177: case 178: case 179:
+        case 205: case 216: case 217: case 218: case 458: case 459: return true;
+        default: return false;
+    }
+}
+
+// selection if there is one, otherwise the whole level
+Layout readLayout(EditorUI* ui) {
+    Layout layout;
     CCArray* source = ui->getSelectedObjects();
     bool selected = source && source->count() > 0;
     if (!selected) source = ui->m_editorLayer->m_objects;
 
     float lo = 1e9f, hi = -1e9f;
     for (auto obj : CCArrayExt<GameObject*>(source)) {
-        if (!obj || isDeco(obj)) continue;
-        deco::Kind kind;
-        if (obj->m_objectType == GameObjectType::Solid) kind = deco::Kind::Block;
-        else if (obj->m_objectType == GameObjectType::Hazard ||
-                 obj->m_objectType == GameObjectType::AnimatedHazard) kind = deco::Kind::Hazard;
-        else continue; // orbs, portals, triggers, slopes stay untouched
+        if (!obj || isOurs(obj)) continue;
 
-        CCRect r = obj->getObjectRect();
         CCPoint p = obj->getPosition();
-        // hazard hitboxes are tiny, so use one block for their decoration
-        float w = kind == deco::Kind::Hazard ? 24.f : r.size.width;
-        float h = kind == deco::Kind::Hazard ? 24.f : r.size.height;
-        float x = kind == deco::Kind::Hazard ? p.x : r.getMidX();
-        float y = kind == deco::Kind::Hazard ? p.y : r.getMidY();
-        boxes.push_back({x, y, w, h, kind});
-        lo = std::min(lo, x);
-        hi = std::max(hi, x);
+        deco::Box box{p.x, p.y, 30.f, 30.f, deco::Kind::Other};
+
+        if (obj->m_objectType == GameObjectType::Solid) {
+            CCRect r = obj->getObjectRect();
+            box = {r.getMidX(), r.getMidY(), r.size.width, r.size.height, deco::Kind::Block};
+        } else if (obj->m_objectType == GameObjectType::Hazard ||
+                   obj->m_objectType == GameObjectType::AnimatedHazard) {
+            float w = obj->getContentSize().width * std::abs(obj->getScaleX());
+            float h = obj->getContentSize().height * std::abs(obj->getScaleY());
+            if (obj->m_objectType == GameObjectType::Hazard && obj->m_objectRadius > 0.f) {
+                box.kind = deco::Kind::Saw;
+                box.w = box.h = std::clamp(std::max(w, h), 10.f, 300.f);
+            } else if (isSpikeId(obj->m_objectID)) {
+                box.kind = deco::Kind::Spike;
+                box.w = w;
+                box.h = h;
+                box.rot = obj->getRotation();
+                box.flipY = obj->m_isFlipY;
+            }
+        } else continue; // orbs, portals, triggers, slopes stay untouched
+
+        bool wantHide = (box.kind == deco::Kind::Block && flag("hide-blocks")) ||
+                        (box.kind == deco::Kind::Spike && flag("hide-spikes") && flag("deco-spikes")) ||
+                        (box.kind == deco::Kind::Saw && flag("hide-saws") && flag("deco-saws"));
+        box.hide = wantHide && !obj->m_isHide; // leave objects the user hid alone
+
+        layout.boxes.push_back(box);
+        layout.objects.push_back(obj);
+        lo = std::min(lo, box.x);
+        hi = std::max(hi, box.x);
     }
-    if (selected && !boxes.empty()) area = {lo - 110.f, hi + 110.f};
-    return boxes;
+    if (selected && !layout.boxes.empty()) layout.area = {lo - 110.f, hi + 110.f};
+    return layout;
 }
 
-int clearDeco(EditorUI* ui, Area area) {
-    // keep the user's layout selected, so Decorate / Random can be pressed again
+// removes our pieces from one editor layer and shows the objects they had replaced
+int clearLayer(EditorUI* ui, Area area, int layer) {
+    // keep the user's layout selected, so buttons can be pressed again
     if (auto selected = ui->getSelectedObjects())
         for (auto obj : CCArrayExt<GameObject*>(selected))
-            if (obj && isDeco(obj)) {
+            if (obj && isDecoOn(obj, layer)) {
                 ui->deselectAll();
                 break;
             }
+
     std::vector<GameObject*> doomed;
-    for (auto obj : CCArrayExt<GameObject*>(ui->m_editorLayer->m_objects))
-        if (obj && isDeco(obj) && area.has(obj->getPositionX())) doomed.push_back(obj);
+    std::vector<CCPoint> markers;
+    for (auto obj : CCArrayExt<GameObject*>(ui->m_editorLayer->m_objects)) {
+        if (!obj || !isDecoOn(obj, layer) || !area.has(obj->getPositionX())) continue;
+        doomed.push_back(obj);
+        if (obj->m_zOrder == deco::MARKER) markers.push_back(obj->getPosition());
+    }
+
+    if (!markers.empty()) {
+        auto byX = [](CCPoint const& a, CCPoint const& b) { return a.x < b.x; };
+        std::sort(markers.begin(), markers.end(), byX);
+        auto marked = [&](CCPoint p) {
+            auto it = std::lower_bound(markers.begin(), markers.end(), CCPoint{p.x - 1.5f, 0}, byX);
+            for (; it != markers.end() && it->x <= p.x + 1.5f; ++it)
+                if (std::abs(it->y - p.y) <= 1.5f) return true;
+            return false;
+        };
+        for (auto obj : CCArrayExt<GameObject*>(ui->m_editorLayer->m_objects)) {
+            if (!obj || isOurs(obj) || !obj->m_isHide) continue;
+            CCRect r = obj->getObjectRect();
+            if (marked(obj->getPosition()) || marked({r.getMidX(), r.getMidY()})) obj->m_isHide = false;
+        }
+    }
+
     for (auto obj : doomed) ui->m_editorLayer->removeObject(obj, true);
     ui->updateButtons();
     return static_cast<int>(doomed.size());
@@ -89,51 +151,196 @@ void setChannel(LevelEditorLayer* lel, int id, deco::RGB c, bool blending, float
     action->m_copyID = 0;
 }
 
-void applyStyle(EditorUI* ui, deco::Style const& style, unsigned seed, bool paintBg) {
-    Area area;
-    auto layout = readLayout(ui, area);
-    if (layout.empty()) {
+void refreshColours(LevelEditorLayer* lel) {
+    lel->levelSettingsUpdated();
+    lel->updateBlendValues();
+}
+
+void place(EditorUI* ui, std::vector<deco::Piece> const& pieces, int editorLayer, int channel) {
+    std::string data;
+    data.reserve(pieces.size() * 95);
+    for (auto const& p : pieces) {
+        data += fmt::format(
+            "1,{},2,{:.2f},3,{:.2f},6,{:.1f},20,{},21,{},24,{},25,{},121,1,128,{:.3f},129,{:.3f};",
+            DECO_OBJECT, p.x, p.y, p.rot, editorLayer, channel + p.slot, p.zLayer, p.zOrder,
+            p.w / 30.f, p.h / 30.f
+        );
+    }
+    if (!data.empty()) ui->m_editorLayer->createObjectsFromString(data, true, false);
+    ui->updateButtons();
+}
+
+unsigned newSeed() {
+    static unsigned counter = 0;
+    return static_cast<unsigned>(std::time(nullptr)) + 7919 * ++counter;
+}
+
+size_t applyBackground(EditorUI* ui, deco::BgType type, deco::Style const& palette, float density, unsigned seed) {
+    auto layout = readLayout(ui);
+    clearLayer(ui, layout.area, bgLayer());
+
+    float minX = 0.f, maxX = 1500.f, minY = 0.f;
+    if (!layout.boxes.empty()) {
+        minX = 1e9f;
+        maxX = -1e9f;
+        minY = 1e9f;
+        for (auto const& b : layout.boxes) {
+            minX = std::min(minX, b.x);
+            maxX = std::max(maxX, b.x);
+            minY = std::min(minY, b.y - b.h / 2);
+        }
+    }
+
+    auto lel = ui->m_editorLayer;
+    int ch = bgChannel();
+    setChannel(lel, ch + deco::Fill, deco::shadeOf(palette.detail), false, 1.f);
+    setChannel(lel, ch + deco::Detail, palette.detail, false, 1.f);
+    setChannel(lel, ch + deco::Edge, palette.edge, false, .75f);
+    setChannel(lel, ch + deco::Glow, palette.glow, true, .18f);
+    if (flag("paint-bg")) {
+        setChannel(lel, 1000, palette.bg, false, 1.f);
+        setChannel(lel, 1001, palette.ground, false, 1.f);
+    }
+    refreshColours(lel);
+
+    auto res = deco::generateBackground(type, minX, maxX, std::max(minY, 0.f), density, seed,
+                                        static_cast<size_t>(intSetting("object-limit")));
+    place(ui, res.pieces, bgLayer(), ch);
+    return res.pieces.size();
+}
+
+void applyStyle(EditorUI* ui, deco::Style const& style, unsigned seed) {
+    // old deco goes first, so previously hidden objects are read as visible again
+    clearLayer(ui, readLayout(ui).area, decoLayer());
+    auto layout = readLayout(ui);
+    if (layout.boxes.empty()) {
         Notification::create("No blocks or spikes found", NotificationIcon::Error)->show();
         return;
     }
 
     auto lel = ui->m_editorLayer;
-    clearDeco(ui, area);
+    int ch = decoChannel();
+    setChannel(lel, ch + deco::Fill, style.fill, false, 1.f);
+    setChannel(lel, ch + deco::Detail, style.detail, false, 1.f);
+    setChannel(lel, ch + deco::Edge, style.edge, false, 1.f);
+    setChannel(lel, ch + deco::Glow, style.glow, true, .2f);
+    setChannel(lel, ch + deco::Shade, deco::shadeOf(style.fill), false, 1.f);
+    setChannel(lel, ch + deco::Light, deco::lightOf(style.detail), false, 1.f);
+    if (flag("paint-bg")) setChannel(lel, 1002, style.edge, true, 1.f);
+    refreshColours(lel);
 
-    int base = baseChannel();
-    setChannel(lel, base + deco::Fill, style.fill, false, 1.f);
-    setChannel(lel, base + deco::Detail, style.detail, false, 1.f);
-    setChannel(lel, base + deco::Edge, style.edge, false, 1.f);
-    setChannel(lel, base + deco::Glow, style.glow, true, .22f);
-    if (paintBg) {
-        setChannel(lel, 1000, style.bg, false, 1.f);
-        setChannel(lel, 1001, style.ground, false, 1.f);
-        setChannel(lel, 1002, style.edge, true, 1.f);
-    }
-    lel->levelSettingsUpdated(); // repaint the editor with the new colours
-    lel->updateBlendValues();
+    deco::Options opt{detailLevel(), flag("deco-spikes"), flag("deco-saws")};
+    auto res = deco::generate(layout.boxes, style, opt, seed, static_cast<size_t>(intSetting("object-limit")));
+    place(ui, res.pieces, decoLayer(), ch);
 
-    auto max = static_cast<size_t>(Mod::get()->getSettingValue<int64_t>("max-objects"));
-    auto pieces = deco::generate(layout, style, seed, max);
+    for (size_t i = 0; i < layout.boxes.size(); ++i)
+        if (layout.boxes[i].hide && res.covered[i]) layout.objects[i]->m_isHide = true;
 
-    std::string data;
-    data.reserve(pieces.size() * 90);
-    for (auto const& p : pieces) {
-        data += fmt::format(
-            "1,{},2,{:.2f},3,{:.2f},6,{:.1f},20,{},21,{},24,{},25,{},121,1,128,{:.3f},129,{:.3f};",
-            DECO_OBJECT, p.x, p.y, p.rot, decoLayer(), base + p.slot, p.zLayer, p.zOrder,
-            p.w / 30.f, p.h / 30.f
-        );
-    }
-    lel->createObjectsFromString(data, true, false);
-    ui->updateButtons();
+    size_t total = res.pieces.size();
+    if (flag("auto-bg")) total += applyBackground(ui, style.back, style, style.density, seed);
 
-    auto msg = fmt::format("{}: {} objects{}", style.name, pieces.size(),
-                           pieces.size() >= max ? " (limit reached)" : "");
-    Notification::create(msg, NotificationIcon::Success)->show();
+    auto msg = fmt::format("{}: {} objects{}", style.name, total,
+                           res.truncated ? " (limit! select a smaller part)" : "");
+    Notification::create(msg, res.truncated ? NotificationIcon::Warning : NotificationIcon::Success)->show();
 }
 
-// ---------- AI: the model only picks a palette and patterns, the mod draws ----------
+int showHidden(EditorUI* ui) {
+    auto layout = readLayout(ui);
+    int count = 0;
+    for (auto obj : layout.objects)
+        if (obj->m_isHide) {
+            obj->m_isHide = false;
+            ++count;
+        }
+    return count;
+}
+
+// ---------- live preview ----------
+
+ccColor4F toColor(deco::RGB c, float a = 1.f) { return {c.r / 255.f, c.g / 255.f, c.b / 255.f, a}; }
+
+void drawPieces(CCDrawNode* node, std::vector<deco::Piece> pieces, std::function<ccColor4F(int)> const& color,
+                CCSize size, float scale, float baseLine) {
+    std::stable_sort(pieces.begin(), pieces.end(), [](deco::Piece const& a, deco::Piece const& b) {
+        return a.zLayer != b.zLayer ? a.zLayer < b.zLayer : a.zOrder < b.zOrder;
+    });
+    for (auto const& p : pieces) {
+        float a = p.rot * 3.14159265f / 180.f, c = std::cos(a), s = std::sin(a);
+        float const corners[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+        CCPoint v[4];
+        for (int i = 0; i < 4; ++i) {
+            float dx = corners[i][0] * p.w / 2, dy = corners[i][1] * p.h / 2;
+            float x = (p.x + dx * c + dy * s) * scale;
+            float y = baseLine + (p.y - dx * s + dy * c) * scale;
+            v[i] = {std::clamp(x, 0.f, size.width), std::clamp(y, 0.f, size.height)};
+        }
+        float minX = std::min({v[0].x, v[1].x, v[2].x, v[3].x}), maxX = std::max({v[0].x, v[1].x, v[2].x, v[3].x});
+        float minY = std::min({v[0].y, v[1].y, v[2].y, v[3].y}), maxY = std::max({v[0].y, v[1].y, v[2].y, v[3].y});
+        if (maxX - minX < .1f || maxY - minY < .1f) continue;
+        auto col = color(p.slot);
+        node->drawPolygon(v, 4, col, 0.f, col);
+    }
+}
+
+std::vector<deco::Box> sampleLayout() {
+    std::vector<deco::Box> boxes;
+    auto block = [&](int cx, int cy) {
+        boxes.push_back({cx * 30.f + 15, cy * 30.f + 15, 30, 30, deco::Kind::Block, 0, false, true});
+    };
+    for (int i = 0; i < 10; ++i) block(i, 0);
+    block(3, 1);
+    block(4, 1);
+    block(4, 2);
+    block(7, 2);
+    block(8, 2);
+    boxes.push_back({45, 45, 30, 30, deco::Kind::Spike, 0, false, flag("hide-spikes")});
+    boxes.push_back({195, 45, 30, 30, deco::Kind::Spike, 0, false, flag("hide-spikes")});
+    boxes.push_back({270, 48, 36, 36, deco::Kind::Saw, 0, false, flag("hide-saws")});
+    return boxes;
+}
+
+constexpr float PREVIEW_W = 380.f, PREVIEW_H = 92.f;
+
+void paintPreview(CCDrawNode* node, deco::Style const& s, deco::BgType bg, float density, bool withDeco) {
+    node->clear();
+    CCSize size{PREVIEW_W, PREVIEW_H};
+    float scale = .68f, baseLine = 10.f, width = PREVIEW_W / scale;
+
+    CCPoint sky[4] = {{0, 0}, {size.width, 0}, {size.width, size.height}, {0, size.height}};
+    node->drawPolygon(sky, 4, toColor(s.bg), 0.f, toColor(s.bg));
+
+    auto back = deco::generateBackground(bg, 90, width - 90, 0, density, 42, 1500);
+    float bgScale = withDeco ? scale : .34f;
+    drawPieces(node, back.pieces, [&](int slot) {
+        switch (slot) {
+            case deco::Fill: return toColor(deco::shadeOf(s.detail));
+            case deco::Detail: return toColor(s.detail);
+            case deco::Edge: return toColor(s.edge, .75f);
+            default: return toColor(s.glow, .18f);
+        }
+    }, size, bgScale, baseLine);
+
+    CCPoint ground[4] = {{0, 0}, {size.width, 0}, {size.width, baseLine}, {0, baseLine}};
+    node->drawPolygon(ground, 4, toColor(s.ground), 0.f, toColor(s.ground));
+    if (!withDeco) return;
+
+    auto boxes = sampleLayout();
+    for (auto& b : boxes) b.x += (width - 300) / 2;
+    deco::Options opt{detailLevel(), flag("deco-spikes"), flag("deco-saws")};
+    auto res = deco::generate(boxes, s, opt, 42, 1500);
+    drawPieces(node, res.pieces, [&](int slot) {
+        switch (slot) {
+            case deco::Fill: return toColor(s.fill);
+            case deco::Detail: return toColor(s.detail);
+            case deco::Edge: return toColor(s.edge);
+            case deco::Glow: return toColor(s.glow, .2f);
+            case deco::Shade: return toColor(deco::shadeOf(s.fill));
+            default: return toColor(deco::lightOf(s.detail));
+        }
+    }, size, scale, baseLine);
+}
+
+// ---------- AI: the model only picks colours and patterns, the mod draws ----------
 
 deco::RGB readColor(matjson::Value const& v, deco::RGB fallback) {
     if (!v.isArray() || v.size() != 3) return fallback;
@@ -163,6 +370,8 @@ deco::Style styleFromJson(matjson::Value const& j) {
     s.top = readEnum(j["top"], s.top);
     s.back = readEnum(j["back"], s.back);
     s.hazard = readEnum(j["hazard"], s.hazard);
+    s.spike = readEnum(j["spike"], s.spike);
+    s.saw = readEnum(j["saw"], s.saw);
     s.glowLayers = std::clamp(static_cast<int>(j["glowLayers"].asInt().unwrapOr(2)), 0, 4);
     s.lineWidth = static_cast<float>(j["lineWidth"].asDouble().unwrapOr(2.0));
     s.density = static_cast<float>(j["density"].asDouble().unwrapOr(0.6));
@@ -172,104 +381,323 @@ deco::Style styleFromJson(matjson::Value const& j) {
 constexpr char const* AI_PROMPT =
     "You design decoration themes for Geometry Dash levels. Reply with ONLY one JSON object, no markdown. Keys: "
     "fill, detail, edge, glow, bg, ground (each [r,g,b] 0-255); "
-    "fillType 0..8 (none,solid,inset,diamond,hstripes,vstripes,cross,checker,corners); "
-    "edgeType 0..3 (none,line,double,dashed); "
-    "top 0..5 (none,grass,crystals,icicles,pillars,spires); "
-    "back 0..8 (none,stars,frames,city,diamonds,beams,bubbles,grid,mountains); "
-    "hazard 0..3 (none,aura,diamond,cross); glowLayers 0..4; lineWidth 0.75..5; density 0.1..1. "
+    "fillType 0..16 (solid,inset,diamond,hstripes,vstripes,cross,checker,corners,bricks,bevel,circuit,tiles,rings,panel,weave,gem,scales); "
+    "edgeType 0..5 (none,line,double,dashed,thick,brackets); "
+    "top 0..7 (none,grass,crystals,icicles,pillars,spires,chains,flowers); "
+    "back 0..16 (none,stars,frames,city,diamonds,beams,bubbles,grid,mountains,moon,pyramids,clouds,waves,circuits,ruins,rain,gears); "
+    "hazard 0..3 (none,aura,diamond,cross); spike 0..4 (outline,layered,split,striped,core); "
+    "saw 0..3 (star,gear,rings,shuriken); glowLayers 0..4; lineWidth 0.75..5; density 0.1..1. "
     "Make edges clearly contrast with fill and bg so the gameplay stays readable. Theme: ";
+
+// ---------- menu ----------
+
+enum Tab { TabDeco, TabBg, TabOptions, TabAI, TabCount };
 
 class DecoPopup : public geode::Popup {
 protected:
+    static inline int s_style = 0;
+    static inline int s_bg = 1;
+    static inline int s_palette = 0;
+    static inline int s_density = 6;
+    static inline int s_tab = TabDeco;
+
     EditorUI* m_ui = nullptr;
-    size_t m_index = 0;
-    CCLabelBMFont* m_name = nullptr;
+    CCNode* m_pages[TabCount]{};
+    CCMenu* m_menus[TabCount]{};
+    CCLayerColor* m_underline = nullptr;
+    CCLabelBMFont* m_styleName = nullptr;
+    CCLabelBMFont* m_styleCount = nullptr;
+    CCLabelBMFont* m_bgName = nullptr;
+    CCLabelBMFont* m_paletteName = nullptr;
+    CCLabelBMFont* m_densityName = nullptr;
+    CCLabelBMFont* m_detailName = nullptr;
     CCLabelBMFont* m_status = nullptr;
+    CCDrawNode* m_preview = nullptr;
+    CCDrawNode* m_bgPreview = nullptr;
     TextInput* m_prompt = nullptr;
-    CCMenuItemToggler* m_paintBg = nullptr;
     async::TaskHolder<web::WebResponse> m_request;
     bool m_busy = false;
 
-    void button(char const* text, CCPoint pos, SEL_MenuHandler cb, float scale = .6f) {
-        auto spr = ButtonSprite::create(text, "goldFont.fnt", "GJ_button_01.png", .8f);
+    CCMenuItemSpriteExtra* button(CCMenu* menu, char const* text, CCPoint pos, SEL_MenuHandler cb,
+                                  float scale = .6f, char const* texture = "GJ_button_01.png") {
+        auto spr = ButtonSprite::create(text, "goldFont.fnt", texture, .8f);
         spr->setScale(scale);
         auto btn = CCMenuItemSpriteExtra::create(spr, this, cb);
         btn->setPosition(pos);
-        m_buttonMenu->addChild(btn);
+        menu->addChild(btn);
+        return btn;
     }
 
-    CCLabelBMFont* label(char const* text, CCPoint pos, float scale) {
+    void arrow(CCMenu* menu, CCPoint pos, bool right, SEL_MenuHandler cb) {
+        auto spr = CCSprite::createWithSpriteFrameName("GJ_arrow_01_001.png");
+        spr->setScale(.55f);
+        spr->setFlipX(right);
+        auto btn = CCMenuItemSpriteExtra::create(spr, this, cb);
+        btn->setPosition(pos);
+        menu->addChild(btn);
+    }
+
+    CCLabelBMFont* label(CCNode* parent, char const* text, CCPoint pos, float scale) {
         auto l = CCLabelBMFont::create(text, "bigFont.fnt");
         l->setScale(scale);
         l->setPosition(pos);
-        m_mainLayer->addChild(l);
+        parent->addChild(l);
         return l;
     }
 
+    void toggle(CCMenu* menu, CCNode* page, char const* text, char const* key, CCPoint pos) {
+        auto t = CCMenuItemToggler::createWithStandardSprites(this, menu_selector(DecoPopup::onToggle), .55f);
+        t->setPosition(pos);
+        t->toggle(flag(key));
+        t->setUserObject(CCString::create(key));
+        menu->addChild(t);
+        auto l = label(page, text, {pos.x + 18, pos.y}, .35f);
+        l->setAnchorPoint({0, .5f});
+    }
+
+    CCDrawNode* previewBox(CCNode* page) {
+        auto frame = CCLayerColor::create({255, 255, 255, 90}, PREVIEW_W + 4, PREVIEW_H + 4);
+        frame->setPosition({18, 114});
+        page->addChild(frame);
+        auto holder = CCNode::create();
+        holder->setContentSize({PREVIEW_W, PREVIEW_H});
+        holder->setAnchorPoint({.5f, .5f});
+        holder->setPosition({210, 162});
+        page->addChild(holder);
+        auto draw = CCDrawNode::create();
+        draw->setBlendFunc({GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA});
+        holder->addChild(draw);
+        return draw;
+    }
+
+    static void pop(CCNode* node, float to, float delay = 0.f) {
+        node->stopAllActions();
+        node->setScale(to * .3f);
+        node->runAction(CCSequence::create(
+            CCDelayTime::create(delay),
+            CCEaseBackOut::create(CCScaleTo::create(.3f, to)),
+            nullptr
+        ));
+    }
+
+    void addSparkles() {
+        for (int i = 0; i < 18; ++i) {
+            float size = 2.f + (i % 3) * 1.5f;
+            auto dot = CCLayerColor::create({255, 255, 255, 0}, size, size);
+            dot->setPosition({14.f + (i * 67) % 390, 10.f + (i * 41) % 250});
+            m_mainLayer->addChild(dot, 1);
+            float time = .8f + (i % 5) * .25f;
+            dot->runAction(CCRepeatForever::create(CCSequence::create(
+                CCFadeTo::create(time, 120), CCFadeTo::create(time, 0), nullptr)));
+            dot->runAction(CCRepeatForever::create(CCSequence::create(
+                CCMoveBy::create(time * 2, {0, 9}), CCMoveBy::create(time * 2, {0, -9}), nullptr)));
+        }
+    }
+
     bool init(EditorUI* ui) {
-        if (!Popup::init(320.f, 240.f)) return false;
+        if (!Popup::init(420.f, 280.f)) return false;
         m_ui = ui;
         this->setTitle("Auto Deco");
-        float cx = 160.f;
+        if (m_title) {
+            m_title->runAction(CCRepeatForever::create(CCSequence::create(
+                CCTintTo::create(1.f, 120, 255, 255), CCTintTo::create(1.f, 255, 140, 255),
+                CCTintTo::create(1.f, 255, 255, 255), nullptr)));
+        }
+        addSparkles();
 
-        m_name = label(deco::presets()[0].name.c_str(), {cx, 185}, .7f);
-        button("<", {40, 185}, menu_selector(DecoPopup::onPrev), .8f);
-        button(">", {280, 185}, menu_selector(DecoPopup::onNext), .8f);
+        char const* names[TabCount] = {"Deco", "Background", "Options", "AI"};
+        float const tabX[TabCount] = {80, 180, 280, 355};
+        for (int i = 0; i < TabCount; ++i) {
+            auto b = button(m_buttonMenu, names[i], {tabX[i], 232}, menu_selector(DecoPopup::onTab), .55f, "GJ_button_04.png");
+            b->setTag(i);
 
-        button("Decorate", {85, 148}, menu_selector(DecoPopup::onApply));
-        button("Random", {180, 148}, menu_selector(DecoPopup::onRandom));
-        button("Clear", {260, 148}, menu_selector(DecoPopup::onClear));
+            m_pages[i] = CCNode::create();
+            m_mainLayer->addChild(m_pages[i], 2);
+            m_menus[i] = CCMenu::create();
+            m_menus[i]->setPosition({0, 0});
+            m_pages[i]->addChild(m_menus[i], 5);
+        }
+        m_underline = CCLayerColor::create({80, 255, 255, 255}, 46, 3);
+        m_underline->setPosition({tabX[s_tab] - 23, 216});
+        m_mainLayer->addChild(m_underline, 3);
 
-        m_paintBg = CCMenuItemToggler::createWithStandardSprites(this, menu_selector(DecoPopup::onNothing), .6f);
-        m_paintBg->setPosition({75, 112});
-        m_paintBg->toggle(true);
-        m_buttonMenu->addChild(m_paintBg);
-        label("Change BG and ground", {180, 112}, .4f);
+        // deco tab
+        auto page = m_pages[TabDeco];
+        auto menu = m_menus[TabDeco];
+        m_preview = previewBox(page);
+        m_styleName = label(page, "", {210, 96}, .6f);
+        m_styleCount = label(page, "", {370, 96}, .3f);
+        arrow(menu, {55, 96}, false, menu_selector(DecoPopup::onPrevStyle));
+        arrow(menu, {335, 96}, true, menu_selector(DecoPopup::onNextStyle));
+        button(menu, "Decorate", {105, 55}, menu_selector(DecoPopup::onApply), .75f);
+        button(menu, "Random", {225, 55}, menu_selector(DecoPopup::onRandom), .7f, "GJ_button_02.png");
+        button(menu, "Clear", {325, 55}, menu_selector(DecoPopup::onClear), .7f, "GJ_button_06.png");
+        label(page, "Selected objects only, or the whole level", {210, 22}, .3f)->setOpacity(150);
 
-        m_prompt = TextInput::create(280.f, "AI theme, e.g. cyberpunk rain");
+        // background tab
+        page = m_pages[TabBg];
+        menu = m_menus[TabBg];
+        m_bgPreview = previewBox(page);
+        m_bgName = label(page, "", {210, 96}, .5f);
+        arrow(menu, {55, 96}, false, menu_selector(DecoPopup::onPrevBg));
+        arrow(menu, {365, 96}, true, menu_selector(DecoPopup::onNextBg));
+        m_paletteName = label(page, "", {210, 67}, .4f);
+        arrow(menu, {55, 67}, false, menu_selector(DecoPopup::onPrevPalette));
+        arrow(menu, {365, 67}, true, menu_selector(DecoPopup::onNextPalette));
+        button(menu, "Create", {75, 30}, menu_selector(DecoPopup::onCreateBg), .65f);
+        button(menu, "Clear", {160, 30}, menu_selector(DecoPopup::onClearBg), .65f, "GJ_button_06.png");
+        button(menu, "-", {245, 30}, menu_selector(DecoPopup::onLessDense), .65f);
+        m_densityName = label(page, "", {305, 30}, .3f);
+        button(menu, "+", {365, 30}, menu_selector(DecoPopup::onMoreDense), .65f);
+
+        // options tab
+        page = m_pages[TabOptions];
+        menu = m_menus[TabOptions];
+        toggle(menu, page, "Invisible blocks", "hide-blocks", {40, 190});
+        toggle(menu, page, "Invisible spikes", "hide-spikes", {40, 160});
+        toggle(menu, page, "Invisible saws", "hide-saws", {40, 130});
+        toggle(menu, page, "Spike deco", "deco-spikes", {230, 190});
+        toggle(menu, page, "Saw deco", "deco-saws", {230, 160});
+        toggle(menu, page, "Background with deco", "auto-bg", {230, 130});
+        toggle(menu, page, "BG and ground colors", "paint-bg", {230, 100});
+        label(page, "(saws stop spinning)", {110, 112}, .25f)->setOpacity(150);
+        m_detailName = label(page, "", {210, 67}, .45f);
+        arrow(menu, {115, 67}, false, menu_selector(DecoPopup::onLessDetail));
+        arrow(menu, {305, 67}, true, menu_selector(DecoPopup::onMoreDetail));
+        button(menu, "Show hidden objects", {210, 30}, menu_selector(DecoPopup::onShow), .6f, "GJ_button_02.png");
+
+        // AI tab
+        page = m_pages[TabAI];
+        menu = m_menus[TabAI];
+        label(page, "Describe a theme (in English is best)", {210, 185}, .38f);
+        m_prompt = TextInput::create(360.f, "e.g. cyberpunk rain");
         m_prompt->setCommonFilter(CommonFilter::Any);
         m_prompt->setMaxCharCount(120);
-        m_prompt->setPosition({cx, 74});
-        m_mainLayer->addChild(m_prompt);
+        m_prompt->setPosition({210, 150});
+        page->addChild(m_prompt);
+        button(menu, "AI Decorate", {210, 100}, menu_selector(DecoPopup::onAI), .75f);
+        m_status = label(page, "", {210, 62}, .35f);
+        label(page, "Needs an Anthropic API key in mod settings", {210, 25}, .3f)->setOpacity(150);
 
-        button("AI Decorate", {cx, 40}, menu_selector(DecoPopup::onAI), .7f);
-        m_status = label("", {cx, 16}, .3f);
+        refresh(false);
+        showTab(s_tab, false);
         return true;
     }
 
-    unsigned seed() {
-        static unsigned counter = 0;
-        return static_cast<unsigned>(std::time(nullptr)) + 7919 * ++counter;
+    deco::Style const& style() { return deco::presets()[s_style]; }
+
+    void refresh(bool animate = true) {
+        int n = static_cast<int>(deco::presets().size());
+        m_styleName->setString(style().name.c_str());
+        m_styleCount->setString(fmt::format("{}/{}", s_style + 1, n).c_str());
+        paintPreview(m_preview, style(), style().back, style().density, true);
+
+        auto bg = static_cast<deco::BgType>(s_bg);
+        auto const& palette = deco::presets()[s_palette];
+        m_bgName->setString(fmt::format("Pattern: {}", deco::bgName(bg)).c_str());
+        m_paletteName->setString(fmt::format("Colors: {}", palette.name).c_str());
+        m_densityName->setString(fmt::format("Density {}", s_density).c_str());
+        paintPreview(m_bgPreview, palette, bg, s_density / 10.f, false);
+
+        char const* levels[] = {"Low", "Medium", "High"};
+        m_detailName->setString(fmt::format("Detail: {}", levels[detailLevel() - 1]).c_str());
+
+        if (animate) {
+            pop(m_styleName, .6f);
+            pop(m_bgName, .5f);
+            for (auto draw : {m_preview, m_bgPreview}) {
+                auto holder = draw->getParent();
+                holder->stopAllActions();
+                holder->setScale(.9f);
+                holder->runAction(CCEaseBackOut::create(CCScaleTo::create(.25f, 1.f)));
+            }
+        }
     }
 
-    void showName() {
-        m_name->setString(deco::presets()[m_index].name.c_str());
+    void showTab(int tab, bool animate) {
+        s_tab = tab;
+        for (int i = 0; i < TabCount; ++i) {
+            m_pages[i]->setVisible(i == tab);
+            m_menus[i]->setEnabled(i == tab);
+        }
+        m_prompt->setEnabled(tab == TabAI);
+
+        float const tabX[TabCount] = {80, 180, 280, 355};
+        m_underline->stopAllActions();
+        CCPoint target{tabX[tab] - 23, 216};
+        if (!animate) m_underline->setPosition(target);
+        else m_underline->runAction(CCEaseExponentialOut::create(CCMoveTo::create(.35f, target)));
+
+        auto page = m_pages[tab];
+        page->stopAllActions();
+        page->setPosition({40, 0});
+        page->runAction(CCEaseBackOut::create(CCMoveTo::create(.3f, {0, 0})));
+
+        float delay = .05f;
+        for (auto node : CCArrayExt<CCNode*>(m_menus[tab]->getChildren())) {
+            pop(node, 1.f, delay);
+            delay += .03f;
+        }
     }
 
-    void onNothing(CCObject*) {}
-    void onPrev(CCObject*) {
-        auto n = deco::presets().size();
-        m_index = (m_index + n - 1) % n;
-        showName();
+    void onTab(CCObject* sender) {
+        int tab = static_cast<CCNode*>(sender)->getTag();
+        if (tab != s_tab) showTab(tab, true);
     }
-    void onNext(CCObject*) {
-        m_index = (m_index + 1) % deco::presets().size();
-        showName();
+
+    static int wrap(int value, int count) { return (value % count + count) % count; }
+    void stepStyle(int d) { s_style = wrap(s_style + d, static_cast<int>(deco::presets().size())); refresh(); }
+    void stepBg(int d) { s_bg = 1 + wrap(s_bg - 1 + d, static_cast<int>(deco::BgType::COUNT) - 1); refresh(); }
+    void stepPalette(int d) { s_palette = wrap(s_palette + d, static_cast<int>(deco::presets().size())); refresh(); }
+    void stepDetail(int d) {
+        Mod::get()->setSavedValue<int64_t>("detail", std::clamp(detailLevel() + d, 1, 3));
+        refresh();
     }
-    void onApply(CCObject*) {
-        applyStyle(m_ui, deco::presets()[m_index], seed(), m_paintBg->isToggled());
+
+    void onPrevStyle(CCObject*) { stepStyle(-1); }
+    void onNextStyle(CCObject*) { stepStyle(1); }
+    void onPrevBg(CCObject*) { stepBg(-1); }
+    void onNextBg(CCObject*) { stepBg(1); }
+    void onPrevPalette(CCObject*) { stepPalette(-1); }
+    void onNextPalette(CCObject*) { stepPalette(1); }
+    void onLessDense(CCObject*) { s_density = std::max(1, s_density - 1); refresh(); }
+    void onMoreDense(CCObject*) { s_density = std::min(10, s_density + 1); refresh(); }
+    void onLessDetail(CCObject*) { stepDetail(-1); }
+    void onMoreDetail(CCObject*) { stepDetail(1); }
+
+    void onToggle(CCObject* sender) {
+        auto t = static_cast<CCMenuItemToggler*>(sender);
+        auto key = static_cast<CCString*>(t->getUserObject())->getCString();
+        // the toggler flips after this callback
+        Mod::get()->setSavedValue<bool>(key, !t->isToggled());
+        refresh(false);
     }
+
+    void onApply(CCObject*) { applyStyle(m_ui, style(), newSeed()); }
     void onRandom(CCObject*) {
-        auto s = seed();
-        auto style = deco::randomStyle(s);
-        m_name->setString(style.name.c_str());
-        applyStyle(m_ui, style, s, m_paintBg->isToggled());
+        auto seed = newSeed();
+        auto random = deco::randomStyle(seed);
+        m_styleName->setString(random.name.c_str());
+        pop(m_styleName, .6f);
+        paintPreview(m_preview, random, random.back, random.density, true);
+        applyStyle(m_ui, random, seed);
     }
     void onClear(CCObject*) {
-        Area area;
-        readLayout(m_ui, area);
-        auto n = clearDeco(m_ui, area);
+        auto n = clearLayer(m_ui, readLayout(m_ui).area, decoLayer());
         Notification::create(fmt::format("Removed {} objects", n), NotificationIcon::Success)->show();
+    }
+    void onCreateBg(CCObject*) {
+        auto n = applyBackground(m_ui, static_cast<deco::BgType>(s_bg), deco::presets()[s_palette],
+                                 s_density / 10.f, newSeed());
+        Notification::create(fmt::format("Background: {} objects", n), NotificationIcon::Success)->show();
+    }
+    void onClearBg(CCObject*) {
+        auto n = clearLayer(m_ui, readLayout(m_ui).area, bgLayer());
+        Notification::create(fmt::format("Removed {} objects", n), NotificationIcon::Success)->show();
+    }
+    void onShow(CCObject*) {
+        auto n = showHidden(m_ui);
+        Notification::create(fmt::format("Shown {} objects", n), NotificationIcon::Success)->show();
     }
 
     void onAI(CCObject*) {
@@ -333,7 +761,7 @@ protected:
                     return;
                 }
                 m_status->setString("Done");
-                applyStyle(m_ui, styleFromJson(parsed.unwrap()), seed(), m_paintBg->isToggled());
+                applyStyle(m_ui, styleFromJson(parsed.unwrap()), newSeed());
             }
         );
     }
@@ -358,6 +786,10 @@ class $modify(AutoDecoEditorUI, EditorUI) {
 
         auto spr = ButtonSprite::create("Deco", "goldFont.fnt", "GJ_button_01.png", .8f);
         spr->setScale(.55f);
+        spr->runAction(CCRepeatForever::create(CCSequence::create(
+            CCEaseSineInOut::create(CCScaleTo::create(.7f, .6f)),
+            CCEaseSineInOut::create(CCScaleTo::create(.7f, .55f)),
+            nullptr)));
         auto btn = CCMenuItemSpriteExtra::create(spr, this, menu_selector(AutoDecoEditorUI::onAutoDeco));
         btn->setID("auto-deco-button"_spr);
 

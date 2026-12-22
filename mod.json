@@ -8,17 +8,54 @@
     },
     "id": "autodeco.generator",
     "name": "Auto Deco",
-    "version": "v1.0.0",
+    "version": "v2.0.0",
     "developer": "you",
-    "description": "Decorate your layout in one click: 16 styles, random and AI themes.",
+    "description": "Decorate your layout in one click: 32 styles, spike and saw deco, backgrounds, AI themes.",
     "dependencies": {
         "geode.node-ids": ">=v1.0.0"
     },
     "settings": {
-        "api-key": { "type": "string", "name": "Anthropic API key", "description": "Only needed for AI Decorate. Stored as plain text on this device.", "default": "" },
-        "model": { "type": "string", "name": "AI model", "default": "claude-haiku-5-5" },
-        "max-objects": { "type": "int", "name": "Max objects", "default": 8000, "min": 500, "max": 40000 },
-        "deco-layer": { "type": "int", "name": "Deco editor layer", "description": "Clear removes colour squares on this layer. Keep your own objects off it.", "default": 99, "min": 1, "max": 500 },
-        "base-channel": { "type": "int", "name": "First colour channel", "description": "Uses 4 channels starting here.", "default": 900, "min": 1, "max": 990 }
+        "api-key": {
+            "type": "string",
+            "name": "Anthropic API key",
+            "description": "Only needed for AI Decorate. Stored as plain text on this device.",
+            "default": ""
+        },
+        "model": {
+            "type": "string",
+            "name": "AI model",
+            "default": "claude-haiku-5-5"
+        },
+        "deco-layer": {
+            "type": "int",
+            "name": "Deco editor layer",
+            "description": "Clear removes colour squares on this layer. Keep your own objects off it.",
+            "default": 99,
+            "min": 1,
+            "max": 500
+        },
+        "base-channel": {
+            "type": "int",
+            "name": "First colour channel",
+            "description": "Uses 10 channels starting here.",
+            "default": 900,
+            "min": 1,
+            "max": 989
+        },
+        "object-limit": {
+            "type": "int",
+            "name": "Max objects per action",
+            "default": 20000,
+            "min": 500,
+            "max": 60000
+        },
+        "bg-layer": {
+            "type": "int",
+            "name": "Background editor layer",
+            "description": "Keep your own objects off it.",
+            "default": 98,
+            "min": 1,
+            "max": 500
+        }
     }
 }

@@ -5,20 +5,33 @@
 
 namespace deco {
 
-enum class Kind { Block, Hazard };
-struct Box { float x, y, w, h; Kind kind; }; // centre + size, GD units (30 = 1 block)
+enum class Kind { Block, Spike, Saw, Other }; // Other = any other hazard: glow only
 
-// colour slots -> level colour channels
-enum Slot { Fill = 0, Detail = 1, Edge = 2, Glow = 3 };
+// centre + size in GD units (30 = 1 block), rot is clockwise degrees
+struct Box {
+    float x, y, w, h;
+    Kind kind;
+    float rot = 0;
+    bool flipY = false;
+    bool hide = false; // the original object will be made invisible
+};
+
+enum Slot { Fill = 0, Detail, Edge, Glow, Shade, Light, SlotCount };
 struct Piece { float x, y, w, h, rot; int slot; int zLayer; int zOrder; };
-
 struct RGB { int r, g, b; };
 
-enum class FillType   { None, Solid, Inset, Diamond, HStripes, VStripes, Cross, Checker, Corners, COUNT };
-enum class EdgeType   { None, Line, Double, Dashed, COUNT };
-enum class TopType    { None, Grass, Crystals, Icicles, Pillars, Spires, COUNT };
-enum class BgType     { None, Stars, Frames, City, Diamonds, Beams, Bubbles, Grid, Mountains, COUNT };
+// z order of the piece that marks "the object under me was hidden by the mod"
+inline constexpr int MARKER = -90;
+
+enum class FillType { Solid, Inset, Diamond, HStripes, VStripes, Cross, Checker, Corners,
+                      Bricks, Bevel, Circuit, Tiles, Rings, Panel, Weave, Gem, Scales, COUNT };
+enum class EdgeType { None, Line, Double, Dashed, Thick, Brackets, COUNT };
+enum class TopType { None, Grass, Crystals, Icicles, Pillars, Spires, Chains, Flowers, COUNT };
+enum class BgType { None, Stars, Frames, City, Diamonds, Beams, Bubbles, Grid, Mountains,
+                    Moon, Pyramids, Clouds, Waves, Circuits, Ruins, Rain, Gears, COUNT };
 enum class HazardType { None, Aura, Diamond, Cross, COUNT };
+enum class SpikeType { Outline, Layered, Split, Striped, Core, COUNT };
+enum class SawType { Star, Gear, Rings, Shuriken, COUNT };
 
 struct Style {
     std::string name;
@@ -28,13 +41,31 @@ struct Style {
     TopType top;
     BgType back;
     HazardType hazard;
-    int glowLayers;   // 0..4
-    float lineWidth;  // 0.75..5
-    float density;    // 0.1..1
+    SpikeType spike;
+    SawType saw;
+    int glowLayers;  // 0..4
+    float lineWidth; // 0.75..5
+    float density;   // 0.1..1
+};
+
+struct Options {
+    int detail = 3; // 1..3
+    bool spikes = true;
+    bool saws = true;
+};
+
+struct Result {
+    std::vector<Piece> pieces;
+    std::vector<char> covered; // per box: fully drawn, safe to hide the original
+    bool truncated = false;
 };
 
 std::vector<Style> const& presets();
 Style randomStyle(unsigned seed);
-std::vector<Piece> generate(std::vector<Box> const& layout, Style const& style, unsigned seed, size_t maxPieces);
+RGB shadeOf(RGB c);
+RGB lightOf(RGB c);
+char const* bgName(BgType t);
+Result generate(std::vector<Box> const& layout, Style const& style, Options const& options, unsigned seed, size_t maxPieces);
+Result generateBackground(BgType type, float minX, float maxX, float baseY, float density, unsigned seed, size_t maxPieces);
 
 }
