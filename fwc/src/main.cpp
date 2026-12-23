@@ -2,6 +2,7 @@
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
+#include <Geode/modify/CCScheduler.hpp>
 #include <Geode/binding/FMODAudioEngine.hpp>
 #include <Geode/utils/file.hpp>
 #include <chrono>
@@ -13,6 +14,36 @@ using namespace geode::prelude;
 namespace {
 
 enum class Mode { Idle, Record, Play, Analyze };
+
+// what the game does not restore exactly from a practice checkpoint
+struct PlayerState {
+    CCPoint position;
+    double yVelocity = 0, xVelocity = 0, fallSpeed = 0;
+    float rotation = 0, rotationSpeed = 0;
+    bool onGround = false, valid = false;
+
+    static PlayerState of(PlayerObject* p) {
+        if (!p) return {};
+        return {p->m_position, p->m_yVelocity, p->m_platformerXVelocity, p->m_fallSpeed,
+                p->getRotation(), p->m_rotationSpeed, p->m_isOnGround, true};
+    }
+    void apply(PlayerObject* p) const {
+        if (!p || !valid) return;
+        p->m_position = position;
+        p->setPosition(position);
+        p->m_yVelocity = yVelocity;
+        p->m_platformerXVelocity = xVelocity;
+        p->m_fallSpeed = fallSpeed;
+        p->setRotation(rotation);
+        p->m_rotationSpeed = rotationSpeed;
+        p->m_isOnGround = onGround;
+    }
+};
+
+struct Saved {
+    int step = 0;
+    PlayerState player1, player2;
+};
 
 struct Bot {
     Mode mode = Mode::Idle;
@@ -26,10 +57,16 @@ struct Bot {
     bool safe = false;      // the bot played in this attempt: do not save progress
     bool died = false, completed = false, trialReady = false, loadedCheckpoint = false;
     int deathStep = 0;
-    std::map<CheckpointObject*, int> checkpoints;
+    std::map<CheckpointObject*, Saved> checkpoints;
 } g;
 
 int setting(char const* key) { return static_cast<int>(Mod::get()->getSettingValue<int64_t>(key)); }
+constexpr float SPEEDS[] = {0.1f, 0.25f, 0.5f, 0.75f, 1.f, 1.25f, 1.5f, 2.f, 3.f};
+
+float speed() {
+    return std::clamp(static_cast<float>(Mod::get()->getSavedValue<double>("speed", 1.0)), 0.1f, 3.f);
+}
+
 bool overlayOn() { return Mod::get()->getSavedValue<bool>("overlay", true); }
 
 std::filesystem::path macroPath(GJGameLevel* level) {
@@ -51,8 +88,12 @@ void writeMacro() {
     if (res.isErr()) log::warn("cannot save macro: {}", res.unwrapErr());
 }
 
-void commitTake() {
-    if (g.mode != Mode::Record || g.take.inputs.empty() || g.step < g.takeBest) return;
+// In practice mode only a path that ends at a checkpoint (or the finish) is kept,
+// a normal attempt is kept if it is the longest one.
+void commitTake(bool keep = false) {
+    if (g.mode != Mode::Record || g.take.inputs.empty()) return;
+    auto pl = PlayLayer::get();
+    if (!keep && ((pl && pl->m_isPracticeMode) || g.step < g.takeBest)) return;
     g.takeBest = g.step;
     g.saved = g.take;
     g.saved.reach = g.step;
@@ -126,6 +167,7 @@ public:
         std::string mode;
         if (g.mode == Mode::Record) mode = fmt::format("REC  {} inputs", g.take.inputs.size());
         if (g.mode == Mode::Play) mode = "PLAY (progress is not saved)";
+        if (speed() != 1.f && g.mode != Mode::Analyze) mode += fmt::format("  speed x{:g}", speed());
         if (g.mode == Mode::Analyze)
             mode = g.analyzer.baseline()
                        ? std::string("ANALYSIS: checking the macro... (pause to stop)")
@@ -218,7 +260,7 @@ void finishAnalysis(bool complete) {
 void startMode(Mode mode) {
     auto pl = PlayLayer::get();
     if (!pl) return;
-    commitTake();
+    commitTake(pl->m_isPracticeMode);
     g.mode = mode;
     g.trialReady = false;
     g.take = {};
@@ -338,7 +380,17 @@ class $modify(FWCPlayLayer, PlayLayer) {
         in.erase(std::remove_if(in.begin(), in.begin() + old,
                                 [](fwc::Input const& i) { return !g.loadedCheckpoint || i.step >= g.step; }),
                  in.begin() + old);
-        for (auto& i : in) i.step = std::min(i.step, g.step);
+        size_t kept = 0;
+        while (kept < in.size() && in[kept].step < g.step) ++kept;
+        for (size_t k = kept; k < in.size(); ++k) in[k].step = g.step; // made during the reset
+
+        // a button still held at the checkpoint must not stay held forever in the macro
+        if (g.mode == Mode::Record && g.loadedCheckpoint) {
+            std::map<std::pair<int, bool>, bool> held;
+            for (size_t k = 0; k < kept; ++k) held[{in[k].button, in[k].player1}] = in[k].down;
+            for (auto const& [key, down] : held)
+                if (down) in.insert(in.begin() + kept++, {g.step, key.first, key.second, false});
+        }
 
         g.cursor = 0;
         if (g.mode == Mode::Play || g.mode == Mode::Analyze) {
@@ -350,15 +402,18 @@ class $modify(FWCPlayLayer, PlayLayer) {
     }
 
     void storeCheckpoint(CheckpointObject* checkpoint) {
-        if (checkpoint) g.checkpoints[checkpoint] = g.step;
+        if (checkpoint) g.checkpoints[checkpoint] = {g.step, PlayerState::of(m_player1), PlayerState::of(m_player2)};
         PlayLayer::storeCheckpoint(checkpoint);
+        commitTake(true); // the way up to a checkpoint is a good one
     }
 
     void loadFromCheckpoint(CheckpointObject* checkpoint) {
         PlayLayer::loadFromCheckpoint(checkpoint);
         auto it = g.checkpoints.find(checkpoint);
         if (it != g.checkpoints.end()) {
-            g.step = it->second;
+            g.step = it->second.step;
+            it->second.player1.apply(m_player1);
+            it->second.player2.apply(m_player2);
             g.loadedCheckpoint = true;
         }
     }
@@ -385,7 +440,7 @@ class $modify(FWCPlayLayer, PlayLayer) {
             g.completed = true;
             return;
         }
-        commitTake();
+        commitTake(true);
         bool test = m_isTestMode;
         if (g.safe) m_isTestMode = true;
         PlayLayer::levelComplete();
@@ -401,13 +456,44 @@ class $modify(FWCPlayLayer, PlayLayer) {
     }
 };
 
+// ---------- speedhack ----------
+
+class $modify(CCScheduler) {
+    void update(float dt) {
+        auto pl = PlayLayer::get();
+        bool active = pl && !pl->m_isPaused && g.mode != Mode::Analyze;
+        float factor = active ? speed() : 1.f;
+        if (factor != 1.f) g.safe = true; // a slowed or sped up attempt does not save progress
+
+        static float pitch = 1.f;
+        if (factor != 1.f || pitch != 1.f) {
+            auto audio = FMODAudioEngine::sharedEngine();
+            if (audio && audio->m_backgroundMusicChannel) audio->m_backgroundMusicChannel->setPitch(factor);
+            pitch = factor;
+        }
+        CCScheduler::update(dt * factor);
+    }
+};
+
 // ---------- menu ----------
 
 class FWCPopup : public Popup {
     PauseLayer* m_pause = nullptr;
+    CCLabelBMFont* m_speed = nullptr;
+
+    void showSpeed() { m_speed->setString(fmt::format("Speed x{:g}", speed()).c_str()); }
+    void stepSpeed(int dir) {
+        int n = std::size(SPEEDS), i = 0;
+        for (int k = 1; k < n; ++k)
+            if (std::fabs(SPEEDS[k] - speed()) < std::fabs(SPEEDS[i] - speed())) i = k;
+        Mod::get()->setSavedValue<double>("speed", SPEEDS[std::clamp(i + dir, 0, n - 1)]);
+        showSpeed();
+    }
+    void onSlower(CCObject*) { stepSpeed(-1); }
+    void onFaster(CCObject*) { stepSpeed(1); }
 
     bool setup(PauseLayer* pause) {
-        if (!Popup::init(340.f, 230.f)) return false;
+        if (!Popup::init(340.f, 264.f)) return false;
         m_pause = pause;
         this->setTitle("Frame Window Counter");
 
@@ -417,20 +503,28 @@ class FWCPopup : public Popup {
                            : std::string("No macro yet: press Record and play");
         auto label = CCLabelBMFont::create(info.c_str(), "chatFont.fnt");
         label->setScale(.7f);
-        label->setPosition({170, 182});
+        label->setPosition({170, 216});
         m_mainLayer->addChild(label);
 
-        add("Record", {95, 145}, menu_selector(FWCPopup::onRecord));
-        add("Play macro", {245, 145}, menu_selector(FWCPopup::onPlay));
-        add("Analyze", {95, 105}, menu_selector(FWCPopup::onAnalyze));
-        add("Stop", {245, 105}, menu_selector(FWCPopup::onStop));
-        add("Overlay on/off", {95, 65}, menu_selector(FWCPopup::onOverlay));
-        add("Export list", {245, 65}, menu_selector(FWCPopup::onExport));
+        add("Record", {95, 180}, menu_selector(FWCPopup::onRecord));
+        add("Play macro", {245, 180}, menu_selector(FWCPopup::onPlay));
+        add("Analyze", {95, 140}, menu_selector(FWCPopup::onAnalyze));
+        add("Stop", {245, 140}, menu_selector(FWCPopup::onStop));
+        add("Overlay on/off", {95, 100}, menu_selector(FWCPopup::onOverlay));
+        add("Export list", {245, 100}, menu_selector(FWCPopup::onExport));
+
+        add("-", {95, 60}, menu_selector(FWCPopup::onSlower));
+        add("+", {245, 60}, menu_selector(FWCPopup::onFaster));
+        m_speed = CCLabelBMFont::create("", "bigFont.fnt");
+        m_speed->setScale(.45f);
+        m_speed->setPosition({170, 60});
+        m_mainLayer->addChild(m_speed);
+        showSpeed();
 
         auto note = CCLabelBMFont::create("Turn off Click Between Frames / Steps and noclip", "chatFont.fnt");
         note->setScale(.55f);
         note->setOpacity(170);
-        note->setPosition({170, 28});
+        note->setPosition({170, 24});
         m_mainLayer->addChild(note);
         return true;
     }

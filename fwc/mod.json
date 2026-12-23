@@ -8,7 +8,7 @@
     },
     "id": "autodeco.fwc",
     "name": "Frame Window Counter",
-    "version": "v1.0.0",
+    "version": "v1.1.0",
     "developer": "you",
     "description": "Record a macro, replay it and measure the frame window of every click and release.",
     "dependencies": {
