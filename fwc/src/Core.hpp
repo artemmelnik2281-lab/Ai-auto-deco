@@ -1,0 +1,173 @@
+#pragma once
+#include <algorithm>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
+
+// Pure logic without Geode, so it can be tested on its own.
+namespace fwc {
+
+struct Input {
+    int step;       // physics step (240 per second) the input is applied on
+    int button;     // 1 jump, 2 left, 3 right
+    bool player1;
+    bool down;
+    int window = -1;    // successful frames, -1 = not analysed
+    bool more = false;  // the search stopped early: the window is at least this big
+};
+
+struct Macro {
+    int reach = 0;  // last step of the recorded attempt
+    std::vector<Input> inputs;
+
+    std::string save() const {
+        std::ostringstream out;
+        out << "FWC1 " << reach << '\n';
+        for (auto const& i : inputs)
+            out << i.step << ' ' << i.button << ' ' << i.player1 << ' ' << i.down << ' ' << i.window << ' ' << i.more << '\n';
+        return out.str();
+    }
+    static Macro load(std::string const& text) {
+        std::istringstream in(text);
+        std::string magic;
+        Macro m;
+        if (!(in >> magic >> m.reach) || magic != "FWC1") return {};
+        Input i{};
+        while (in >> i.step >> i.button >> i.player1 >> i.down >> i.window >> i.more) m.inputs.push_back(i);
+        std::stable_sort(m.inputs.begin(), m.inputs.end(), [](auto const& a, auto const& b) { return a.step < b.step; });
+        return m;
+    }
+};
+
+// Replays the macro again and again, moving one input at a time.
+//   1. baseline: the unchanged macro, to see how far it survives
+//   2. for every input: 1, 2, 3... steps earlier until a fail, then later until a fail
+class Analyzer {
+public:
+    void start(Macro const& macro, int horizon, int maxOffset) {
+        m_base = macro.inputs;
+        for (auto& i : m_base) { i.window = -1; i.more = false; }
+        m_horizon = horizon;
+        m_max = maxOffset;
+        m_index = 0;
+        m_baseline = true;
+        m_reach = macro.reach;
+        m_done = m_base.empty();
+        m_trial = m_base;
+        m_target = m_base.empty() ? 0 : std::max(macro.reach, m_base.back().step + 1);
+    }
+
+    bool done() const { return m_done; }
+    bool baseline() const { return m_baseline; }
+    size_t index() const { return m_index; }
+    size_t count() const { return m_base.size(); }
+    int reach() const { return m_reach; }
+    std::vector<Input> const& inputs() const { return m_trial; } // what to replay now
+    int target() const { return m_target; }                      // survive until this step
+    std::vector<Input> const& results() const { return m_base; }
+
+    // survived: reached target() or finished the level. step: where it ended.
+    void report(bool survived, int step) {
+        if (m_done) return;
+        if (m_baseline) {
+            m_baseline = false;
+            m_reach = survived ? m_target : step;
+            beginInput();
+            return;
+        }
+        if (survived) (m_offset < 0 ? m_low : m_high) = m_offset;
+        int next = m_offset < 0 ? m_offset - 1 : m_offset + 1;
+        if (survived && allowed(next)) return prepare(next);
+        if (survived) m_limited = true; // never saw a fail on this side
+        if (m_offset < 0 && allowed(1)) return prepare(1);
+        finishInput();
+    }
+
+private:
+    bool allowed(int offset) const {
+        if (std::abs(offset) > m_max) return false;
+        auto const& in = m_base[m_index];
+        int step = in.step + offset;
+        if (step < 0) return false;
+        // inputs of one button keep their order
+        for (size_t k = 0; k < m_base.size(); ++k) {
+            auto const& other = m_base[k];
+            if (k == m_index || other.button != in.button || other.player1 != in.player1) continue;
+            if (k < m_index && step <= other.step) return false;
+            if (k > m_index && step >= other.step) return false;
+        }
+        return true;
+    }
+
+    void prepare(int offset) {
+        m_offset = offset;
+        auto const& in = m_base[m_index];
+        m_trial = m_base;
+        m_trial[m_index].step = in.step + offset;
+        std::stable_sort(m_trial.begin(), m_trial.end(), [](auto const& a, auto const& b) { return a.step < b.step; });
+        // judge shortly after the following input, so one input is measured at a time
+        int after = std::max(in.step, in.step + offset);
+        for (auto const& other : m_base)
+            if (other.step > in.step) { after = std::max(after, other.step); break; }
+        m_target = std::min(after + m_horizon, std::max(m_reach - 1, in.step + 1));
+    }
+
+    void beginInput() {
+        // inputs at or after the death of the baseline cannot be measured
+        if (m_index >= m_base.size() || m_base[m_index].step + 1 >= m_reach) {
+            m_done = true;
+            return;
+        }
+        m_low = m_high = 0;
+        m_limited = false;
+        if (allowed(-1)) return prepare(-1);
+        if (allowed(1)) return prepare(1);
+        m_limited = true;
+        finishInput();
+    }
+
+    void finishInput() {
+        auto& in = m_base[m_index];
+        // a side that stopped without trying a failing offset leaves only a lower bound
+        bool lowBound = !allowed(m_low - 1), highBound = !allowed(m_high + 1);
+        in.window = m_high - m_low + 1;
+        in.more = m_limited || lowBound || highBound;
+        ++m_index;
+        beginInput();
+    }
+
+    std::vector<Input> m_base, m_trial;
+    size_t m_index = 0;
+    int m_offset = 0, m_low = 0, m_high = 0, m_target = 0;
+    int m_horizon = 120, m_max = 12, m_reach = 0;
+    bool m_baseline = true, m_done = true, m_limited = false;
+};
+
+struct Stats {
+    std::map<int, int> histogram; // exact window -> inputs
+    int measured = 0, tight = 0, smallest = 0;
+};
+
+inline Stats statsOf(std::vector<Input> const& inputs, int tightLimit) {
+    Stats s;
+    for (auto const& i : inputs) {
+        if (i.window < 0) continue;
+        ++s.measured;
+        if (i.more) continue;
+        ++s.histogram[i.window];
+        if (i.window <= tightLimit) ++s.tight;
+        if (!s.smallest || i.window < s.smallest) s.smallest = i.window;
+    }
+    return s;
+}
+
+// tight inputs during the second (240 steps) before `step`
+inline int tightPerSecond(std::vector<Input> const& inputs, int step, int tightLimit) {
+    int n = 0;
+    for (auto const& i : inputs)
+        if (i.step <= step && i.step > step - 240 && i.window >= 0 && !i.more && i.window <= tightLimit) ++n;
+    return n;
+}
+
+}

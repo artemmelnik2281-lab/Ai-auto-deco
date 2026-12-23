@@ -1,5 +1,8 @@
 name: Build Auto Deco
-on: [push, workflow_dispatch]
+on:
+  workflow_dispatch:
+  push:
+    paths-ignore: ["fwc/**"]
 
 jobs:
   build:
