@@ -126,20 +126,18 @@ ccColor3B windowColor(fwc::Input const& i) {
     return bin < 0 ? ccColor3B{190, 190, 190} : BIN_COLORS[bin];
 }
 
-// ---------- path of the player with a ring at every input ----------
+// ---------- a hollow ring at every input ----------
 
 class Trail : public CCNode {
     CCDrawNode* m_draw = nullptr;
-    CCPoint m_last[2];
-    bool m_has[2] = {false, false};
-    int m_segments = 0;
+    int m_marks = 0;
 
-    // long paths are split into pieces so old ones can be thrown away
+    // rings are split into pieces so old ones can be thrown away
     void newChunk() {
         m_draw = CCDrawNode::create();
         this->addChild(m_draw);
-        m_segments = 0;
-        if (this->getChildrenCount() > 8)
+        m_marks = 0;
+        if (this->getChildrenCount() > 4)
             static_cast<CCNode*>(this->getChildren()->objectAtIndex(0))->removeFromParent();
     }
 
@@ -154,33 +152,28 @@ public:
 
     void clear() {
         this->removeAllChildren();
-        m_has[0] = m_has[1] = false;
         newChunk();
     }
 
-    void add(int player, CCPoint pos) {
-        if (m_has[player]) {
-            float d = ccpDistance(pos, m_last[player]);
-            if (d < 4.f) return;
-            if (d < 150.f) { // a bigger jump is a teleport
-                if (++m_segments > 250) newChunk();
-                m_draw->drawSegment(m_last[player], pos, 2.2f, {0.45f, 0.95f, 0.1f, 1.f});
-            }
-        }
-        m_has[player] = true;
-        m_last[player] = pos;
-    }
-
     void mark(CCPoint pos, fwc::Input const& in) {
+        if (++m_marks > 60) newChunk();
         auto c = windowColor(in);
         ccColor4F color{c.r / 255.f, c.g / 255.f, c.b / 255.f, 1.f};
-        m_draw->drawDot(pos, 5.5f, color);
-        m_draw->drawDot(pos, 3.f, in.down ? ccColor4F{0.1f, 0.1f, 0.15f, 1.f} : ccColor4F{1.f, 1.f, 1.f, 1.f});
+
+        // only the outline is drawn, the middle stays empty
+        constexpr int PARTS = 40;
+        constexpr float RADIUS = 14.f;
+        auto at = [&](int i) {
+            float a = i * 6.2831853f / PARTS;
+            return ccp(pos.x + std::cos(a) * RADIUS, pos.y + std::sin(a) * RADIUS);
+        };
+        for (int i = 0; i < PARTS; ++i) m_draw->drawSegment(at(i), at(i + 1), 1.4f, color);
+
         if (in.window < 0) return;
         auto label = CCLabelBMFont::create(windowText(in).c_str(), "bigFont.fnt");
-        label->setScale(.3f);
+        label->setScale(.5f);
         label->setColor(c);
-        label->setPosition({pos.x, pos.y + (in.down ? -13.f : 13.f)});
+        label->setPosition({pos.x, pos.y + (in.down ? -26.f : 26.f)});
         m_draw->addChild(label);
     }
 };
@@ -362,7 +355,6 @@ class $modify(GJBaseGameLayer) {
         if (g.mode != Mode::Analyze && overlayOn()) {
             if (auto t = trail()) {
                 if (m_player1) {
-                    t->add(0, m_player1->getPosition());
                     // rings for measured inputs of the saved macro
                     if (g.mode != Mode::Record) {
                         while (g.marked < g.saved.inputs.size() && g.saved.inputs[g.marked].step <= g.step) {
@@ -372,7 +364,6 @@ class $modify(GJBaseGameLayer) {
                         }
                     }
                 }
-                if (m_gameState.m_isDualMode && m_player2) t->add(1, m_player2->getPosition());
             }
         }
         ++g.step;
