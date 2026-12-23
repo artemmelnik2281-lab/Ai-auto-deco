@@ -53,6 +53,7 @@ struct Bot {
     fwc::Analyzer analyzer;
     int step = 0;           // physics steps since the start of the attempt
     size_t cursor = 0;      // next input to replay
+    size_t marked = 0;      // next saved input to draw on the path
     bool injecting = false;
     bool safe = false;      // the bot played in this attempt: do not save progress
     bool died = false, completed = false, trialReady = false, loadedCheckpoint = false;
@@ -115,22 +116,91 @@ std::string windowText(fwc::Input const& i) {
     return fmt::format("{}{}f", i.window, i.more ? "+" : "");
 }
 
+constexpr ccColor3B BIN_COLORS[fwc::BINS] = {
+    {245, 245, 245}, {160, 140, 255}, {80, 165, 255}, {70, 220, 240}, {95, 230, 120},
+    {255, 235, 80}, {255, 175, 60}, {255, 105, 60}, {255, 80, 130},
+};
+
 ccColor3B windowColor(fwc::Input const& i) {
-    if (i.window < 0 || i.more) return {200, 200, 200};
-    if (i.window <= 1) return {255, 60, 60};
-    if (i.window <= 3) return {255, 150, 40};
-    if (i.window <= 6) return {255, 230, 60};
-    return {90, 240, 110};
+    int bin = fwc::binOf(i);
+    return bin < 0 ? ccColor3B{190, 190, 190} : BIN_COLORS[bin];
+}
+
+// ---------- path of the player with a ring at every input ----------
+
+class Trail : public CCNode {
+    CCDrawNode* m_draw = nullptr;
+    CCPoint m_last[2];
+    bool m_has[2] = {false, false};
+    int m_segments = 0;
+
+    // long paths are split into pieces so old ones can be thrown away
+    void newChunk() {
+        m_draw = CCDrawNode::create();
+        this->addChild(m_draw);
+        m_segments = 0;
+        if (this->getChildrenCount() > 8)
+            static_cast<CCNode*>(this->getChildren()->objectAtIndex(0))->removeFromParent();
+    }
+
+public:
+    static Trail* create() {
+        auto ret = new Trail();
+        ret->init();
+        ret->autorelease();
+        ret->newChunk();
+        return ret;
+    }
+
+    void clear() {
+        this->removeAllChildren();
+        m_has[0] = m_has[1] = false;
+        newChunk();
+    }
+
+    void add(int player, CCPoint pos) {
+        if (m_has[player]) {
+            float d = ccpDistance(pos, m_last[player]);
+            if (d < 4.f) return;
+            if (d < 150.f) { // a bigger jump is a teleport
+                if (++m_segments > 250) newChunk();
+                m_draw->drawSegment(m_last[player], pos, 2.2f, {0.45f, 0.95f, 0.1f, 1.f});
+            }
+        }
+        m_has[player] = true;
+        m_last[player] = pos;
+    }
+
+    void mark(CCPoint pos, fwc::Input const& in) {
+        auto c = windowColor(in);
+        ccColor4F color{c.r / 255.f, c.g / 255.f, c.b / 255.f, 1.f};
+        m_draw->drawDot(pos, 5.5f, color);
+        m_draw->drawDot(pos, 3.f, in.down ? ccColor4F{0.1f, 0.1f, 0.15f, 1.f} : ccColor4F{1.f, 1.f, 1.f, 1.f});
+        if (in.window < 0) return;
+        auto label = CCLabelBMFont::create(windowText(in).c_str(), "bigFont.fnt");
+        label->setScale(.3f);
+        label->setColor(c);
+        label->setPosition({pos.x, pos.y + (in.down ? -13.f : 13.f)});
+        m_draw->addChild(label);
+    }
+};
+
+Trail* trail() {
+    auto pl = PlayLayer::get();
+    if (!pl || !pl->m_objectLayer) return nullptr;
+    return static_cast<Trail*>(pl->m_objectLayer->getChildByID("trail"_spr));
 }
 
 // ---------- overlay ----------
 
 class Overlay : public CCNode {
+    CCLabelBMFont* m_bins[fwc::BINS] = {};
+    CCLabelBMFont* m_ms = nullptr;
+    CCLabelBMFont* m_hz = nullptr;
+    CCLabelBMFont* m_top = nullptr;
+    CCLabelBMFont* m_name = nullptr;
+    CCLabelBMFont* m_bottom = nullptr;
     CCLabelBMFont* m_mode = nullptr;
-    CCLabelBMFont* m_big = nullptr;
-    CCLabelBMFont* m_next = nullptr;
-    CCLabelBMFont* m_stats = nullptr;
-    int m_shown = -1;
 
     CCLabelBMFont* make(char const* font, float scale, CCPoint pos, CCPoint anchor) {
         auto l = CCLabelBMFont::create("", font);
@@ -152,78 +222,64 @@ public:
 
     void setup() {
         auto size = CCDirector::get()->getWinSize();
-        m_mode = make("chatFont.fnt", .6f, {6, size.height - 6}, {0, 1});
-        m_stats = make("chatFont.fnt", .55f, {6, size.height - 22}, {0, 1});
-        m_big = make("bigFont.fnt", 1.f, {size.width / 2, size.height - 45}, {.5f, .5f});
-        m_next = make("chatFont.fnt", .6f, {size.width / 2, size.height - 66}, {.5f, .5f});
+        float y = size.height - 16;
+        for (int i = 0; i < fwc::BINS; ++i, y -= 12.f) {
+            m_bins[i] = make("bigFont.fnt", .32f, {6, y}, {0, .5f});
+            m_bins[i]->setColor(BIN_COLORS[i]);
+        }
+        m_ms = make("bigFont.fnt", .32f, {6, y - 2}, {0, .5f});
+        m_hz = make("bigFont.fnt", .32f, {6, y - 14}, {0, .5f});
+        m_top = make("bigFont.fnt", .42f, {size.width / 2, size.height - 10}, {.5f, .5f});
+        m_name = make("chatFont.fnt", .45f, {size.width / 2, size.height - 23}, {.5f, .5f});
+        m_name->setString("Frame Window Counter");
+        m_name->setOpacity(130);
+        m_bottom = make("bigFont.fnt", .36f, {6, 6}, {0, 0});
+        m_mode = make("chatFont.fnt", .55f, {size.width - 40, size.height - 10}, {1, .5f});
         this->setZOrder(1000);
     }
 
     void refresh() {
         this->setVisible(overlayOn());
-        if (!overlayOn()) return;
-        auto const& inputs = g.saved.inputs;
+        auto pl = PlayLayer::get();
+        if (!overlayOn() || !pl) return;
 
         std::string mode;
-        if (g.mode == Mode::Record) mode = fmt::format("REC  {} inputs", g.take.inputs.size());
-        if (g.mode == Mode::Play) mode = "PLAY (progress is not saved)";
-        if (speed() != 1.f && g.mode != Mode::Analyze) mode += fmt::format("  speed x{:g}", speed());
+        if (g.mode == Mode::Record) mode = fmt::format("REC {}", g.take.inputs.size());
+        if (g.mode == Mode::Play) mode = "BOT";
         if (g.mode == Mode::Analyze)
             mode = g.analyzer.baseline()
-                       ? std::string("ANALYSIS: checking the macro... (pause to stop)")
-                       : fmt::format("ANALYSIS: input {}/{}  (pause to stop)", g.analyzer.index() + 1, g.analyzer.count());
+                       ? std::string("checking macro... (pause to stop)")
+                       : fmt::format("analysis {}/{} (pause to stop)", g.analyzer.index() + 1, g.analyzer.count());
+        if (speed() != 1.f && g.mode != Mode::Analyze) mode += fmt::format("  x{:g}", speed());
         m_mode->setString(mode.c_str());
 
-        if (g.mode == Mode::Analyze) {
-            m_big->setString("");
-            m_next->setString("");
-            m_stats->setString("");
-            return;
+        auto const& inputs = g.saved.inputs;
+        bool numbers = g.mode != Mode::Analyze && fwc::statsOf(inputs, 1).measured > 0;
+        auto counts = fwc::binsUpTo(inputs, g.step);
+        for (int i = 0; i < fwc::BINS; ++i)
+            m_bins[i]->setString(numbers ? fmt::format("{}: {}", fwc::binName(i), counts[i]).c_str() : "");
+
+        // window of the last counted input in milliseconds and as a tap rate
+        fwc::Input const* last = nullptr;
+        for (auto const& in : inputs) {
+            if (in.step > g.step) break;
+            if (fwc::binOf(in) >= 0) last = &in;
         }
-
-        int tight = setting("tight");
-        auto st = fwc::statsOf(inputs, tight);
-        if (!st.measured) {
-            m_big->setString("");
-            m_next->setString("");
-            m_stats->setString("");
-            return;
-        }
-
-        // last input that has passed and the next one
-        int last = -1;
-        size_t k = 0;
-        for (; k < inputs.size() && inputs[k].step <= g.step; ++k)
-            if (inputs[k].down || !inputs[k].more) last = static_cast<int>(k);
-
-        if (last >= 0 && g.step - inputs[last].step < 180) {
-            auto const& in = inputs[last];
-            m_big->setString(fmt::format("{}{}", windowText(in), in.down ? "" : " release").c_str());
-            m_big->setColor(windowColor(in));
-            if (last != m_shown) {
-                m_shown = last;
-                m_big->stopAllActions();
-                m_big->setScale(1.4f);
-                m_big->runAction(CCEaseBackOut::create(CCScaleTo::create(.15f, .9f)));
-            }
+        if (numbers && last) {
+            float ms = last->window * 1000.f / 240.f;
+            auto plus = last->more ? "+" : "";
+            m_ms->setString(fmt::format("{:.2f}ms{}", ms, plus).c_str());
+            m_hz->setString(fmt::format("{:.0f}hz{}", 1000.f / ms, plus).c_str());
         } else {
-            m_big->setString("");
-            m_shown = -1;
+            m_ms->setString("");
+            m_hz->setString("");
         }
 
-        std::string next;
-        for (; k < inputs.size(); ++k) {
-            if (inputs[k].window < 0 || inputs[k].more) continue;
-            next = fmt::format("next: {} in {:.1f}s", windowText(inputs[k]), (inputs[k].step - g.step) / 240.f);
-            break;
-        }
-        m_next->setString(next.c_str());
-
-        auto text = fmt::format("tight (<={}f): {}\ntight/s: {}\nsmallest: {}f\n", tight, st.tight,
-                                fwc::tightPerSecond(inputs, g.step, tight), st.smallest);
-        for (auto const& [window, count] : st.histogram)
-            if (window <= 10) text += fmt::format("{}f x{}\n", window, count);
-        m_stats->setString(text.c_str());
+        float percent = pl->getCurrentPercent();
+        m_top->setString(g.mode == Mode::Analyze ? "" : fmt::format("{:.4f}%", percent).c_str());
+        m_bottom->setString(g.mode == Mode::Analyze
+                                ? ""
+                                : fmt::format("{:.2f}%\n{:.2f}", percent, g.step / 240.f).c_str());
     }
 };
 
@@ -284,7 +340,11 @@ class $modify(GJBaseGameLayer) {
         bool bot = g.mode == Mode::Play || g.mode == Mode::Analyze;
         if (inLevel && bot && !g.injecting) return; // the player's taps are ignored while the bot plays
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
-        if (inLevel && g.mode == Mode::Record) g.take.inputs.push_back({g.step, button, isPlayer1, down});
+        if (inLevel && g.mode == Mode::Record) {
+            g.take.inputs.push_back({g.step, button, isPlayer1, down});
+            auto player = isPlayer1 ? m_player1 : m_player2;
+            if (auto t = trail(); t && player && overlayOn()) t->mark(player->getPosition(), g.take.inputs.back());
+        }
     }
 
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
@@ -299,6 +359,22 @@ class $modify(GJBaseGameLayer) {
             }
         }
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
+        if (g.mode != Mode::Analyze && overlayOn()) {
+            if (auto t = trail()) {
+                if (m_player1) {
+                    t->add(0, m_player1->getPosition());
+                    // rings for measured inputs of the saved macro
+                    if (g.mode != Mode::Record) {
+                        while (g.marked < g.saved.inputs.size() && g.saved.inputs[g.marked].step <= g.step) {
+                            auto const& in = g.saved.inputs[g.marked++];
+                            auto player = in.player1 ? m_player1 : m_player2;
+                            if (player && in.window >= 0 && in.step == g.step) t->mark(player->getPosition(), in);
+                        }
+                    }
+                }
+                if (m_gameState.m_isDualMode && m_player2) t->add(1, m_player2->getPosition());
+            }
+        }
         ++g.step;
     }
 
@@ -354,6 +430,11 @@ class $modify(FWCPlayLayer, PlayLayer) {
         if (!PlayLayer::init(level, useReplay, dontCreateObjects)) return false;
         auto text = file::readString(macroPath(level));
         if (text.isOk()) g.saved = fwc::Macro::load(text.unwrap());
+        if (m_objectLayer) {
+            auto t = Trail::create();
+            t->setID("trail"_spr);
+            m_objectLayer->addChild(t, 10000);
+        }
         if (m_uiLayer) {
             auto o = Overlay::create();
             o->setID("overlay"_spr);
@@ -393,6 +474,10 @@ class $modify(FWCPlayLayer, PlayLayer) {
         }
 
         g.cursor = 0;
+        g.marked = 0;
+        while (g.marked < g.saved.inputs.size() && g.saved.inputs[g.marked].step < g.step) ++g.marked;
+        if (g.mode != Mode::Analyze)
+            if (auto t = trail()) t->clear();
         if (g.mode == Mode::Play || g.mode == Mode::Analyze) {
             auto const& list = playing();
             while (g.cursor < list.size() && list[g.cursor].step < g.step) ++g.cursor;
@@ -565,6 +650,7 @@ class FWCPopup : public Popup {
     }
     void onOverlay(CCObject*) {
         Mod::get()->setSavedValue<bool>("overlay", !overlayOn());
+        if (auto t = trail()) t->setVisible(overlayOn());
         if (auto o = overlay()) o->refresh();
         Notification::create(overlayOn() ? "Overlay on" : "Overlay off")->show();
     }

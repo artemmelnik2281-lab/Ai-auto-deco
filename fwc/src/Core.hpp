@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <map>
 #include <sstream>
 #include <string>
@@ -168,6 +169,31 @@ inline int tightPerSecond(std::vector<Input> const& inputs, int step, int tightL
     for (auto const& i : inputs)
         if (i.step <= step && i.step > step - 240 && i.window >= 0 && !i.more && i.window <= tightLimit) ++n;
     return n;
+}
+
+// groups of the on-screen counter, from wide to tight
+inline constexpr int BINS = 9;
+
+inline char const* binName(int bin) {
+    static char const* const names[BINS] = {"10+", "8-10", "6-8", "5-6", "4-5", "3-4", "2-3", "1-2", "0-1"};
+    return names[bin];
+}
+
+// which group an input belongs to, -1 if unknown (not measured, or only a small lower bound)
+inline int binOf(Input const& i) {
+    if (i.window < 1) return -1;
+    if (i.window > 10) return 0;
+    if (i.more) return -1;
+    if (i.window >= 9) return 1;
+    if (i.window >= 7) return 2;
+    return 9 - i.window; // 6 -> 3 ... 1 -> 8
+}
+
+inline std::array<int, BINS> binsUpTo(std::vector<Input> const& inputs, int step) {
+    std::array<int, BINS> counts{};
+    for (auto const& i : inputs)
+        if (i.step <= step && binOf(i) >= 0) ++counts[binOf(i)];
+    return counts;
 }
 
 }
