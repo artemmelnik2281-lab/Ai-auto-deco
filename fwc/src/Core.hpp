@@ -20,11 +20,12 @@ struct Input {
 
 struct Macro {
     int reach = 0;  // last step of the recorded attempt
+    bool imported = false; // made by another bot, the frame offset is not confirmed yet
     std::vector<Input> inputs;
 
     std::string save() const {
         std::ostringstream out;
-        out << "FWC1 " << reach << '\n';
+        out << (imported ? "FWC2 " : "FWC1 ") << reach << '\n';
         for (auto const& i : inputs)
             out << i.step << ' ' << i.button << ' ' << i.player1 << ' ' << i.down << ' ' << i.window << ' ' << i.more << '\n';
         return out.str();
@@ -33,7 +34,8 @@ struct Macro {
         std::istringstream in(text);
         std::string magic;
         Macro m;
-        if (!(in >> magic >> m.reach) || magic != "FWC1") return {};
+        if (!(in >> magic >> m.reach) || (magic != "FWC1" && magic != "FWC2")) return {};
+        m.imported = magic == "FWC2";
         Input i{};
         while (in >> i.step >> i.button >> i.player1 >> i.down >> i.window >> i.more) m.inputs.push_back(i);
         std::stable_sort(m.inputs.begin(), m.inputs.end(), [](auto const& a, auto const& b) { return a.step < b.step; });
@@ -55,6 +57,10 @@ public:
         m_baseline = true;
         m_reach = macro.reach;
         m_done = m_base.empty();
+        m_imported = macro.imported;
+        m_try = 0;
+        m_bestReach = -1;
+        m_shift = m_bestShift = 0;
         m_trial = m_base;
         m_target = m_base.empty() ? 0 : std::max(macro.reach, m_base.back().step + 1);
     }
@@ -67,13 +73,27 @@ public:
     std::vector<Input> const& inputs() const { return m_trial; } // what to replay now
     int target() const { return m_target; }                      // survive until this step
     std::vector<Input> const& results() const { return m_base; }
+    float progress() const {
+        if (m_done) return 1.f;
+        return m_baseline || m_base.empty() ? 0.f : float(m_index) / float(m_base.size());
+    }
 
     // survived: reached target() or finished the level. step: where it ended.
     void report(bool survived, int step) {
         if (m_done) return;
         if (m_baseline) {
+            int reached = survived ? m_target : step - m_shift;
+            if (reached > m_bestReach) { m_bestReach = reached; m_bestShift = m_shift; }
+            // an imported macro may be a frame or two off, find the offset that lives longest
+            static constexpr int SHIFTS[] = {0, -1, 1, -2, 2};
+            if (m_imported && !survived && ++m_try < 5) {
+                m_shift = SHIFTS[m_try];
+                m_trial = shifted(m_shift);
+                return;
+            }
             m_baseline = false;
-            m_reach = survived ? m_target : step;
+            m_base = shifted(m_bestShift);
+            m_reach = m_bestReach + (survived ? 0 : m_bestShift);
             beginInput();
             return;
         }
@@ -86,6 +106,12 @@ public:
     }
 
 private:
+    std::vector<Input> shifted(int by) const {
+        auto copy = m_base;
+        for (auto& i : copy) i.step = std::max(0, i.step + by);
+        return copy;
+    }
+
     bool allowed(int offset) const {
         if (std::abs(offset) > m_max) return false;
         auto const& in = m_base[m_index];
@@ -142,7 +168,8 @@ private:
     size_t m_index = 0;
     int m_offset = 0, m_low = 0, m_high = 0, m_target = 0;
     int m_horizon = 120, m_max = 12, m_reach = 0;
-    bool m_baseline = true, m_done = true, m_limited = false;
+    bool m_baseline = true, m_done = true, m_limited = false, m_imported = false;
+    int m_try = 0, m_shift = 0, m_bestShift = 0, m_bestReach = -1;
 };
 
 struct Stats {

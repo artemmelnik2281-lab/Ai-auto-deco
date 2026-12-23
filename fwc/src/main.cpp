@@ -8,6 +8,7 @@
 #include <chrono>
 #include <map>
 #include "Core.hpp"
+#include "Import.hpp"
 
 using namespace geode::prelude;
 
@@ -157,23 +158,24 @@ public:
 
     void mark(CCPoint pos, fwc::Input const& in) {
         if (++m_marks > 60) newChunk();
+        pos = ccp(pos.x - 6.f, pos.y - 7.f);
         auto c = windowColor(in);
         ccColor4F color{c.r / 255.f, c.g / 255.f, c.b / 255.f, 1.f};
 
         // only the outline is drawn, the middle stays empty
         constexpr int PARTS = 40;
-        constexpr float RADIUS = 14.f;
+        constexpr float RADIUS = 10.f;
         auto at = [&](int i) {
             float a = i * 6.2831853f / PARTS;
             return ccp(pos.x + std::cos(a) * RADIUS, pos.y + std::sin(a) * RADIUS);
         };
-        for (int i = 0; i < PARTS; ++i) m_draw->drawSegment(at(i), at(i + 1), 1.4f, color);
+        for (int i = 0; i < PARTS; ++i) m_draw->drawSegment(at(i), at(i + 1), 1.f, color);
 
         if (in.window < 0) return;
         auto label = CCLabelBMFont::create(windowText(in).c_str(), "bigFont.fnt");
-        label->setScale(.5f);
+        label->setScale(.36f);
         label->setColor(c);
-        label->setPosition({pos.x, pos.y + (in.down ? -26.f : 26.f)});
+        label->setPosition({pos.x, pos.y + (in.down ? -19.f : 19.f)});
         m_draw->addChild(label);
     }
 };
@@ -194,6 +196,35 @@ class Overlay : public CCNode {
     CCLabelBMFont* m_name = nullptr;
     CCLabelBMFont* m_bottom = nullptr;
     CCLabelBMFont* m_mode = nullptr;
+    CCNode* m_panel = nullptr;
+    CCLayerColor* m_bar = nullptr;
+    CCLabelBMFont* m_percent = nullptr;
+    CCLabelBMFont* m_detail = nullptr;
+
+    void makePanel(CCSize size) {
+        m_panel = CCNode::create();
+        m_panel->setPosition({size.width / 2, size.height / 2});
+        this->addChild(m_panel);
+        auto box = [&](ccColor4B color, float w, float h, CCPoint pos) {
+            auto layer = CCLayerColor::create(color, w, h);
+            layer->setPosition(pos);
+            m_panel->addChild(layer);
+            return layer;
+        };
+        box({0, 0, 0, 210}, 260, 110, {-130, -55});
+        box({60, 60, 70, 255}, 220, 14, {-110, -20});
+        m_bar = box({80, 220, 110, 255}, 220, 14, {-110, -20});
+        auto text = [&](char const* font, float scale, float y) {
+            auto l = CCLabelBMFont::create("", font);
+            l->setScale(scale);
+            l->setPosition({0, y});
+            m_panel->addChild(l);
+            return l;
+        };
+        text("goldFont.fnt", .6f, 38)->setString("Analysis");
+        m_percent = text("bigFont.fnt", .55f, 12);
+        m_detail = text("chatFont.fnt", .55f, -37);
+    }
 
     CCLabelBMFont* make(char const* font, float scale, CCPoint pos, CCPoint anchor) {
         auto l = CCLabelBMFont::create("", font);
@@ -229,20 +260,28 @@ public:
         m_bottom = make("bigFont.fnt", .36f, {6, 6}, {0, 0});
         m_mode = make("chatFont.fnt", .55f, {size.width - 40, size.height - 10}, {1, .5f});
         this->setZOrder(1000);
+        makePanel(size);
     }
 
     void refresh() {
-        this->setVisible(overlayOn());
+        // the analysis panel is shown even when the counter is turned off
+        bool analyzing = g.mode == Mode::Analyze;
+        this->setVisible(overlayOn() || analyzing);
         auto pl = PlayLayer::get();
-        if (!overlayOn() || !pl) return;
+        m_panel->setVisible(analyzing);
+        if ((!overlayOn() && !analyzing) || !pl) return;
+        if (analyzing) {
+            float done = g.analyzer.progress();
+            m_percent->setString(fmt::format("{:.1f}%", done * 100.f).c_str());
+            m_bar->setScaleX(done);
+            auto detail = g.analyzer.baseline() ? std::string("checking the macro...")
+                                                : fmt::format("input {} of {}", std::min(g.analyzer.index() + 1, g.analyzer.count()), g.analyzer.count());
+            m_detail->setString((detail + "   (pause to stop)").c_str());
+        }
 
         std::string mode;
         if (g.mode == Mode::Record) mode = fmt::format("REC {}", g.take.inputs.size());
         if (g.mode == Mode::Play) mode = "BOT";
-        if (g.mode == Mode::Analyze)
-            mode = g.analyzer.baseline()
-                       ? std::string("checking macro... (pause to stop)")
-                       : fmt::format("analysis {}/{} (pause to stop)", g.analyzer.index() + 1, g.analyzer.count());
         if (speed() != 1.f && g.mode != Mode::Analyze) mode += fmt::format("  x{:g}", speed());
         m_mode->setString(mode.c_str());
 
@@ -293,8 +332,11 @@ void quietAudio() {
 }
 
 void finishAnalysis(bool complete) {
-    g.saved.inputs = g.analyzer.results();
-    writeMacro();
+    if (!g.analyzer.baseline()) {
+        g.saved.inputs = g.analyzer.results();
+        g.saved.imported = false;
+        writeMacro();
+    }
     auto st = fwc::statsOf(g.saved.inputs, setting("tight"));
     int reach = g.analyzer.reach(), recorded = g.saved.reach;
     startMode(Mode::Idle);
@@ -325,6 +367,11 @@ void startMode(Mode mode) {
     }
 }
 
+}
+
+$on_mod(Loaded) {
+    std::error_code ec;
+    std::filesystem::create_directories(Mod::get()->getSaveDir() / "macros", ec);
 }
 
 class $modify(GJBaseGameLayer) {
@@ -551,10 +598,144 @@ class $modify(CCScheduler) {
     }
 };
 
+// ---------- macro files ----------
+
+std::filesystem::path macroDir() {
+    auto dir = Mod::get()->getSaveDir() / "macros";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return dir;
+}
+
+std::string utf8(std::filesystem::path const& path) {
+    return string::pathToString(path);
+}
+
+bool readMacroFile(std::filesystem::path const& path, fwc::Macro& out) {
+    std::error_code ec;
+    if (std::filesystem::file_size(path, ec) > 20'000'000 || ec) return false;
+    auto data = file::readBinary(path);
+    if (data.isErr()) return false;
+    auto bytes = data.unwrap();
+    std::string text(bytes.begin(), bytes.end());
+    if (text.rfind("FWC", 0) == 0) {
+        out = fwc::Macro::load(text);
+        return !out.inputs.empty();
+    }
+    return fwc::importReplay(text, out);
+}
+
+std::vector<std::filesystem::path> macroFiles() {
+    std::vector<std::filesystem::path> files;
+    std::error_code ec;
+    for (auto const& entry : std::filesystem::directory_iterator(macroDir(), ec)) {
+        auto ext = string::toLower(utf8(entry.path().extension()));
+        if (entry.is_regular_file(ec) && ext != ".txt") files.push_back(entry.path());
+    }
+    std::sort(files.begin(), files.end());
+    return files;
+}
+
+bool useMacro(std::filesystem::path const& path) {
+    fwc::Macro macro;
+    if (!readMacroFile(path, macro)) {
+        FLAlertLayer::create("FWC", "This file is not a supported macro.\n(.gdr, .gdr.json, .gdr2, .fwc)", "OK")->show();
+        return false;
+    }
+    commitTake();
+    g.mode = Mode::Idle;
+    g.take = {};
+    g.saved = macro;
+    g.marked = 0;
+    writeMacro();
+    Notification::create(fmt::format("Loaded {} inputs", g.saved.inputs.size()), NotificationIcon::Success)->show();
+    return true;
+}
+
+class MacroList : public Popup {
+    static constexpr int PER_PAGE = 5;
+    std::vector<std::filesystem::path> m_files;
+    CCMenu* m_list = nullptr;
+    CCLabelBMFont* m_pageText = nullptr;
+    int m_page = 0;
+
+    bool setup() {
+        if (!Popup::init(340.f, 260.f)) return false;
+        this->setTitle("Macros");
+        m_files = macroFiles();
+        m_list = CCMenu::create();
+        m_list->setPosition({0, 0});
+        m_mainLayer->addChild(m_list);
+        m_pageText = CCLabelBMFont::create("", "chatFont.fnt");
+        m_pageText->setScale(.6f);
+        m_pageText->setPosition({170, 40});
+        m_mainLayer->addChild(m_pageText);
+
+        auto where = CCLabelBMFont::create(utf8(macroDir()).c_str(), "chatFont.fnt");
+        where->setPosition({170, 16});
+        where->limitLabelWidth(320.f, .5f, .15f);
+        where->setOpacity(160);
+        m_mainLayer->addChild(where);
+        fill();
+        return true;
+    }
+
+    void button(CCNode* sprite, CCPoint pos, SEL_MenuHandler handler, int tag) {
+        auto item = CCMenuItemSpriteExtra::create(sprite, this, handler);
+        item->setPosition(pos);
+        item->setTag(tag);
+        m_list->addChild(item);
+    }
+
+    void fill() {
+        m_list->removeAllChildren();
+        int pages = std::max(1, (static_cast<int>(m_files.size()) + PER_PAGE - 1) / PER_PAGE);
+        m_page = (m_page + pages) % pages;
+        float y = 205;
+        for (int i = m_page * PER_PAGE; i < static_cast<int>(m_files.size()) && i < (m_page + 1) * PER_PAGE; ++i, y -= 33) {
+            auto name = utf8(m_files[i].filename());
+            if (name.size() > 30) name = name.substr(0, 28) + "..";
+            auto sprite = ButtonSprite::create(name.c_str());
+            sprite->setScale(.6f);
+            button(sprite, {170, y}, menu_selector(MacroList::onPick), i);
+        }
+        if (pages > 1) {
+            for (int dir : {-1, 1}) {
+                auto sprite = ButtonSprite::create(dir < 0 ? "<" : ">");
+                sprite->setScale(.6f);
+                button(sprite, {170.f + dir * 70.f, 40}, menu_selector(MacroList::onPage), dir + 1);
+            }
+        }
+        m_pageText->setString(m_files.empty() ? "No macros yet" : fmt::format("{}/{}", m_page + 1, pages).c_str());
+    }
+
+    void onPage(CCObject* sender) {
+        m_page += static_cast<CCNode*>(sender)->getTag() - 1;
+        fill();
+    }
+
+    void onPick(CCObject* sender) {
+        auto path = m_files[static_cast<CCNode*>(sender)->getTag()];
+        if (useMacro(path)) this->onClose(nullptr);
+    }
+
+public:
+    static MacroList* create() {
+        auto ret = new MacroList();
+        if (ret->setup()) {
+            ret->autorelease();
+            return ret;
+        }
+        delete ret;
+        return nullptr;
+    }
+};
+
 // ---------- menu ----------
 
 class FWCPopup : public Popup {
     PauseLayer* m_pause = nullptr;
+    async::TaskHolder<file::PickResult> m_picker;
     CCLabelBMFont* m_speed = nullptr;
 
     void showSpeed() { m_speed->setString(fmt::format("Speed x{:g}", speed()).c_str()); }
@@ -569,7 +750,7 @@ class FWCPopup : public Popup {
     void onFaster(CCObject*) { stepSpeed(1); }
 
     bool setup(PauseLayer* pause) {
-        if (!Popup::init(340.f, 264.f)) return false;
+        if (!Popup::init(340.f, 300.f)) return false;
         m_pause = pause;
         this->setTitle("Frame Window Counter");
 
@@ -579,21 +760,23 @@ class FWCPopup : public Popup {
                            : std::string("No macro yet: press Record and play");
         auto label = CCLabelBMFont::create(info.c_str(), "chatFont.fnt");
         label->setScale(.7f);
-        label->setPosition({170, 216});
+        label->setPosition({170, 252});
         m_mainLayer->addChild(label);
 
-        add("Record", {95, 180}, menu_selector(FWCPopup::onRecord));
-        add("Play macro", {245, 180}, menu_selector(FWCPopup::onPlay));
-        add("Analyze", {95, 140}, menu_selector(FWCPopup::onAnalyze));
-        add("Stop", {245, 140}, menu_selector(FWCPopup::onStop));
-        add("Overlay on/off", {95, 100}, menu_selector(FWCPopup::onOverlay));
-        add("Export list", {245, 100}, menu_selector(FWCPopup::onExport));
+        add("Record", {95, 216}, menu_selector(FWCPopup::onRecord));
+        add("Play macro", {245, 216}, menu_selector(FWCPopup::onPlay));
+        add("Analyze", {95, 180}, menu_selector(FWCPopup::onAnalyze));
+        add("Stop", {245, 180}, menu_selector(FWCPopup::onStop));
+        add("Overlay on/off", {95, 144}, menu_selector(FWCPopup::onOverlay));
+        add("Export list", {245, 144}, menu_selector(FWCPopup::onExport));
 
-        add("-", {95, 60}, menu_selector(FWCPopup::onSlower));
-        add("+", {245, 60}, menu_selector(FWCPopup::onFaster));
+        add("My macros", {95, 108}, menu_selector(FWCPopup::onList));
+        add("Import file", {245, 108}, menu_selector(FWCPopup::onImport));
+        add("-", {95, 66}, menu_selector(FWCPopup::onSlower));
+        add("+", {245, 66}, menu_selector(FWCPopup::onFaster));
         m_speed = CCLabelBMFont::create("", "bigFont.fnt");
         m_speed->setScale(.45f);
-        m_speed->setPosition({170, 60});
+        m_speed->setPosition({170, 66});
         m_mainLayer->addChild(m_speed);
         showSpeed();
 
@@ -626,6 +809,35 @@ class FWCPopup : public Popup {
         return true;
     }
 
+    void onList(CCObject*) {
+        if (auto list = MacroList::create()) {
+            this->onClose(nullptr);
+            list->show();
+        }
+    }
+    void onImport(CCObject*) {
+        m_picker.spawn(file::pick(file::PickMode::OpenFile, {}), [](file::PickResult result) {
+            if (result.isErr() || !result.unwrap().has_value()) return;
+            auto source = std::move(result).unwrap().value();
+            fwc::Macro check;
+            if (!readMacroFile(source, check)) {
+                FLAlertLayer::create("FWC", "This file is not a supported macro.\n(.gdr, .gdr.json, .gdr2, .fwc)", "OK")->show();
+                return;
+            }
+            // keep a copy in the macros folder, do not overwrite older files
+            auto name = source.filename();
+            auto target = macroDir() / name;
+            std::error_code ec;
+            for (int n = 2; std::filesystem::exists(target, ec) && n < 1000; ++n)
+                target = macroDir() / (std::to_string(n) + "-" + utf8(name));
+            std::filesystem::copy_file(source, target, ec);
+            if (ec) {
+                FLAlertLayer::create("FWC", "Could not copy the file.", "OK")->show();
+                return;
+            }
+            if (PlayLayer::get()) useMacro(target);
+        });
+    }
     void onRecord(CCObject*) { leaveTo(Mode::Record); }
     void onPlay(CCObject*) { if (!needMacro()) leaveTo(Mode::Play); }
     void onAnalyze(CCObject*) { if (!needMacro()) leaveTo(Mode::Analyze); }
