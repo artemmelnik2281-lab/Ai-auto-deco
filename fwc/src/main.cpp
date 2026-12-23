@@ -150,6 +150,8 @@ ccColor3B windowColor(fwc::Input const& i) {
 class Trail : public CCNode {
     CCDrawNode* m_draw = nullptr;
     int m_marks = 0;
+    float m_lastX = -1000.f;
+    int m_row = 0;
 
     // rings are split into pieces so old ones can be thrown away
     void newChunk() {
@@ -171,6 +173,7 @@ public:
 
     void clear() {
         this->removeAllChildren();
+        m_lastX = -1000.f;
         newChunk();
     }
 
@@ -190,11 +193,15 @@ public:
         for (int i = 0; i < PARTS; ++i) m_draw->drawSegment(at(i), at(i + 1), 1.f, color);
 
         if (in.window < 0) return;
-        auto label = CCLabelBMFont::create(windowText(in).c_str(), "bigFont.fnt");
-        label->setScale(.36f);
+        // close clicks would hide each other's numbers, so they take turns in three rows
+        m_row = std::fabs(pos.x - m_lastX) < 32.f ? (m_row + 1) % 3 : 0;
+        m_lastX = pos.x;
+        auto text = fmt::format("{}{}", in.window, in.more ? "+" : "");
+        auto label = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
+        label->setScale(.5f);
         label->setColor(c);
-        label->setPosition({pos.x, pos.y + (in.down ? -19.f : 19.f)});
-        m_draw->addChild(label);
+        label->setPosition({pos.x, pos.y + 21.f + m_row * 15.f});
+        m_draw->addChild(label, 1);
     }
 };
 
@@ -431,7 +438,7 @@ class $modify(GJBaseGameLayer) {
                 auto player = in.player1 ? m_player1 : m_player2;
                 if (!player || player->m_isDead || in.window < 0 || in.step != g.step) continue;
                 playWindowSound(in);
-                if (auto t = trail(); t && overlayOn()) t->mark(player->getPosition(), in);
+                if (auto t = trail(); t && overlayOn() && (in.down || !in.more)) t->mark(player->getPosition(), in);
             }
         }
         ++g.step;
