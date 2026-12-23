@@ -69,7 +69,27 @@ float speed() {
     return std::clamp(static_cast<float>(Mod::get()->getSavedValue<double>("speed", 1.0)), 0.1f, 3.f);
 }
 
+bool soundsOn() { return Mod::get()->getSavedValue<bool>("sounds", true); }
+
+// 1 frame: metal hit, everything else: the orb sound with its own pitch
+void playWindowSound(fwc::Input const& in) {
+    // releases that do not matter would only add noise
+    if (in.window < 1 || (!in.down && in.more) || !soundsOn()) return;
+    bool metal = in.window == 1 && !in.more;
+    float pitch = metal || (in.more && in.window < 15) ? 1.f : fwc::orbPitch(in.window);
+    auto file = Mod::get()->getResourcesDir() / (metal ? "metal.mp3" : "orb.mp3");
+    FMODAudioEngine::sharedEngine()->playEffect(string::pathToString(file), pitch, 0.f, 1.f);
+}
+
 bool overlayOn() { return Mod::get()->getSavedValue<bool>("overlay", true); }
+
+// geode/mods/fwcounter/macros in the game's save folder
+std::filesystem::path macroDir() {
+    auto dir = dirs::getModsSaveDir() / "fwcounter" / "macros";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return dir;
+}
 
 std::filesystem::path macroPath(GJGameLevel* level) {
     std::string name = std::to_string(level->m_levelID.value());
@@ -77,15 +97,13 @@ std::filesystem::path macroPath(GJGameLevel* level) {
         name = "local-";
         for (unsigned char c : std::string(level->m_levelName.c_str())) name += std::isalnum(c) ? char(c) : '_';
     }
-    return Mod::get()->getSaveDir() / "macros" / (name + ".fwc");
+    return macroDir() / (name + ".fwc");
 }
 
 void writeMacro() {
     auto pl = PlayLayer::get();
     if (!pl) return;
     auto path = macroPath(pl->m_level);
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
     auto res = file::writeString(path, g.saved.save());
     if (res.isErr()) log::warn("cannot save macro: {}", res.unwrapErr());
 }
@@ -370,8 +388,15 @@ void startMode(Mode mode) {
 }
 
 $on_mod(Loaded) {
+    // move macros saved by older versions into the new folder
     std::error_code ec;
-    std::filesystem::create_directories(Mod::get()->getSaveDir() / "macros", ec);
+    auto target = macroDir();
+    auto old = Mod::get()->getSaveDir() / "macros";
+    std::vector<std::filesystem::path> files;
+    for (auto const& entry : std::filesystem::directory_iterator(old, ec)) files.push_back(entry.path());
+    for (auto const& file : files)
+        if (!std::filesystem::exists(target / file.filename(), ec))
+            std::filesystem::rename(file, target / file.filename(), ec);
 }
 
 class $modify(GJBaseGameLayer) {
@@ -399,18 +424,14 @@ class $modify(GJBaseGameLayer) {
             }
         }
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
-        if (g.mode != Mode::Analyze && overlayOn()) {
-            if (auto t = trail()) {
-                if (m_player1) {
-                    // rings for measured inputs of the saved macro
-                    if (g.mode != Mode::Record) {
-                        while (g.marked < g.saved.inputs.size() && g.saved.inputs[g.marked].step <= g.step) {
-                            auto const& in = g.saved.inputs[g.marked++];
-                            auto player = in.player1 ? m_player1 : m_player2;
-                            if (player && in.window >= 0 && in.step == g.step) t->mark(player->getPosition(), in);
-                        }
-                    }
-                }
+        // rings and sounds for measured inputs of the saved macro
+        if (g.mode == Mode::Play || g.mode == Mode::Idle) {
+            while (g.marked < g.saved.inputs.size() && g.saved.inputs[g.marked].step <= g.step) {
+                auto const& in = g.saved.inputs[g.marked++];
+                auto player = in.player1 ? m_player1 : m_player2;
+                if (!player || player->m_isDead || in.window < 0 || in.step != g.step) continue;
+                playWindowSound(in);
+                if (auto t = trail(); t && overlayOn()) t->mark(player->getPosition(), in);
             }
         }
         ++g.step;
@@ -600,13 +621,6 @@ class $modify(CCScheduler) {
 
 // ---------- macro files ----------
 
-std::filesystem::path macroDir() {
-    auto dir = Mod::get()->getSaveDir() / "macros";
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    return dir;
-}
-
 std::string utf8(std::filesystem::path const& path) {
     return string::pathToString(path);
 }
@@ -772,6 +786,7 @@ class FWCPopup : public Popup {
 
         add("My macros", {95, 108}, menu_selector(FWCPopup::onList));
         add("Import file", {245, 108}, menu_selector(FWCPopup::onImport));
+        add("Sounds on/off", {170, 42}, menu_selector(FWCPopup::onSounds));
         add("-", {95, 66}, menu_selector(FWCPopup::onSlower));
         add("+", {245, 66}, menu_selector(FWCPopup::onFaster));
         m_speed = CCLabelBMFont::create("", "bigFont.fnt");
@@ -783,7 +798,7 @@ class FWCPopup : public Popup {
         auto note = CCLabelBMFont::create("Turn off Click Between Frames / Steps and noclip", "chatFont.fnt");
         note->setScale(.55f);
         note->setOpacity(170);
-        note->setPosition({170, 24});
+        note->setPosition({170, 16});
         m_mainLayer->addChild(note);
         return true;
     }
@@ -850,6 +865,10 @@ class FWCPopup : public Popup {
         } else {
             leaveTo(Mode::Idle);
         }
+    }
+    void onSounds(CCObject*) {
+        Mod::get()->setSavedValue<bool>("sounds", !soundsOn());
+        Notification::create(soundsOn() ? "Sounds on" : "Sounds off")->show();
     }
     void onOverlay(CCObject*) {
         Mod::get()->setSavedValue<bool>("overlay", !overlayOn());

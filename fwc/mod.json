@@ -8,9 +8,12 @@
     },
     "id": "autodeco.fwc",
     "name": "Frame Window Counter",
-    "version": "v1.4.0",
+    "version": "v1.5.0",
     "developer": "you",
     "description": "Record a macro, replay it and measure the frame window of every click and release.",
+    "resources": {
+        "files": ["resources/*.mp3"]
+    },
     "dependencies": {
         "geode.node-ids": ">=v1.0.0"
     },

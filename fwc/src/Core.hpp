@@ -198,6 +198,12 @@ inline int tightPerSecond(std::vector<Input> const& inputs, int step, int tightL
     return n;
 }
 
+// pitch of the orb sound: higher for 15+ frames, a bit lower with every frame less
+inline float orbPitch(int window) {
+    if (window >= 15) return 1.15f;
+    return 0.75f + (std::max(window, 2) - 2) * (0.35f / 12.f);
+}
+
 // groups of the on-screen counter, from wide to tight
 inline constexpr int BINS = 9;
 
