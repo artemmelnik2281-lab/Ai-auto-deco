@@ -46,7 +46,14 @@ struct Saved {
     PlayerState player1, player2;
 };
 
+// while the bot works the game always advances in equal portions (2 physics steps),
+// so lag or screen refresh rate cannot change the physics between attempts
+constexpr float CHUNK = 1.f / 120.f;
+constexpr uint64_t SEED = 1; // same random triggers in every attempt
+
 struct Bot {
+    float waiting = 0.f;     // game time not yet simulated
+    bool clickBetween = false; // the player's own "click between steps" setting
     Mode mode = Mode::Idle;
     fwc::Macro saved;       // the macro of the current level
     fwc::Macro take;        // the attempt being recorded
@@ -54,7 +61,6 @@ struct Bot {
     fwc::Analyzer analyzer;
     int step = 0;           // physics steps since the start of the attempt
     size_t cursor = 0;      // next input to replay
-    size_t fix = 0;         // next position fix
     size_t marked = 0;      // next saved input to draw on the path
     bool injecting = false;
     bool safe = false;      // the bot played in this attempt: do not save progress
@@ -125,33 +131,6 @@ void press(GJBaseGameLayer* layer, bool down, int button, bool player1) {
     g.injecting = true;
     layer->handleButton(down, button, player1);
     g.injecting = false;
-}
-
-void recordFix(PlayerObject* p, int player) {
-    if (!p || p->m_isDead) return;
-    g.take.fixes.push_back({g.step, player, p->m_position.x, p->m_position.y, p->getRotation(),
-                            p->m_yVelocity, p->m_platformerXVelocity, true});
-}
-
-// put the players back where they were when the macro was recorded
-void applyFixes(PlayerObject* p1, PlayerObject* p2) {
-    bool analyzing = g.mode == Mode::Analyze;
-    int shift = analyzing ? g.analyzer.shift() : 0;
-    int limit = analyzing ? g.analyzer.fixLimit() : 1 << 30;
-    auto const& fixes = g.saved.fixes;
-    while (g.fix < fixes.size() && fixes[g.fix].step + shift < g.step) ++g.fix;
-    for (; g.fix < fixes.size() && fixes[g.fix].step + shift == g.step; ++g.fix) {
-        auto const& f = fixes[g.fix];
-        auto p = f.player ? p2 : p1;
-        if (!p || p->m_isDead || g.step > limit) continue;
-        p->m_position = ccp(f.x, f.y);
-        p->setPosition(p->m_position);
-        if (f.velocity) {
-            p->setRotation(f.rotation);
-            p->m_yVelocity = f.yVelocity;
-            p->m_platformerXVelocity = f.xVelocity;
-        }
-    }
 }
 
 std::vector<fwc::Input> const& playing() {
@@ -389,7 +368,6 @@ void quietAudio() {
 void finishAnalysis(bool complete) {
     // an analysis that measured nothing must not wipe the windows found before
     if (!g.analyzer.baseline() && fwc::statsOf(g.analyzer.results(), 1).measured > 0) {
-        for (auto& f : g.saved.fixes) f.step = std::max(0, f.step + g.analyzer.shift());
         g.saved.inputs = g.analyzer.results();
         g.saved.imported = false;
         writeMacro();
@@ -455,14 +433,7 @@ class $modify(GJBaseGameLayer) {
         if (static_cast<GJBaseGameLayer*>(PlayLayer::get()) != this || isHalfTick)
             return GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
 
-        if (g.mode == Mode::Record) {
-            auto& fixes = g.take.fixes;
-            while (!fixes.empty() && fixes.back().step >= g.step) fixes.pop_back(); // retried after a checkpoint
-            recordFix(m_player1, 0);
-            if (m_gameState.m_isDualMode) recordFix(m_player2, 1);
-        }
         if (g.mode == Mode::Play || g.mode == Mode::Analyze) {
-            applyFixes(m_player1, m_gameState.m_isDualMode ? m_player2 : nullptr);
             auto const& list = playing();
             while (g.cursor < list.size() && list[g.cursor].step <= g.step) {
                 auto const& in = list[g.cursor++];
@@ -487,8 +458,19 @@ class $modify(GJBaseGameLayer) {
         auto pl = PlayLayer::get();
         if (static_cast<GJBaseGameLayer*>(pl) != this) return GJBaseGameLayer::update(dt);
 
+        // half steps would put inputs between the steps the macro knows about
+        m_clickBetweenSteps = g.mode == Mode::Idle && g.clickBetween;
+
         if (g.mode != Mode::Analyze) {
-            GJBaseGameLayer::update(dt);
+            if (g.mode == Mode::Idle) {
+                GJBaseGameLayer::update(dt);
+            } else {
+                g.waiting = std::min(g.waiting + dt, CHUNK * 12); // after a long lag, slow down instead
+                while (g.waiting >= CHUNK) {
+                    g.waiting -= CHUNK;
+                    GJBaseGameLayer::update(CHUNK);
+                }
+            }
             if (auto o = overlay()) o->refresh();
             return;
         }
@@ -507,7 +489,7 @@ class $modify(GJBaseGameLayer) {
                 g.trialReady = true;
             }
             int before = g.step;
-            GJBaseGameLayer::update(1.f / 60.f);
+            GJBaseGameLayer::update(CHUNK);
 
             int target = g.analyzer.target();
             bool failed = g.died && g.deathStep < target;
@@ -533,6 +515,7 @@ class $modify(FWCPlayLayer, PlayLayer) {
         g.saved = {};
         g.checkpoints.clear();
         if (!PlayLayer::init(level, useReplay, dontCreateObjects)) return false;
+        g.clickBetween = m_clickBetweenSteps;
         auto text = file::readString(macroPath(level));
         if (text.isOk()) g.saved = fwc::Macro::load(text.unwrap());
         if (m_objectLayer) {
@@ -558,6 +541,13 @@ class $modify(FWCPlayLayer, PlayLayer) {
 
         PlayLayer::resetLevel(); // may load a practice checkpoint and change g.step
         m_isTestMode = test;
+        if (g.mode != Mode::Idle) {
+            // every attempt starts from exactly the same state
+            m_extraDelta = 0;
+            g.waiting = 0.f;
+            m_randomSeed = SEED;
+            GameToolbox::fast_srand(SEED);
+        }
         if (g.mode == Mode::Idle || g.mode == Mode::Record) g.safe = false;
 
         // drop recorded inputs that are now in the future, keep the ones made during the reset
@@ -579,7 +569,6 @@ class $modify(FWCPlayLayer, PlayLayer) {
         }
 
         g.cursor = 0;
-        g.fix = 0;
         g.marked = 0;
         while (g.marked < g.saved.inputs.size() && g.saved.inputs[g.marked].step < g.step) ++g.marked;
         if (g.mode != Mode::Analyze)

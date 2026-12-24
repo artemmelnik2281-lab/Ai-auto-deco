@@ -167,32 +167,7 @@ struct Reader {
 
 struct RawInput { double frame; int button; bool player2, down; };
 
-// xdBot "frame fixes": player positions saved next to the inputs
-inline void readFixes(Value const& root, std::vector<Fix>& out) {
-    auto list = root.find("frameFixes");
-    if (!list) return;
-    for (auto const& item : list->items) {
-        auto frame = item.find("frame");
-        if (!frame || !(frame->number >= 0 && frame->number < 1e8)) continue;
-        for (int player = 0; player < 2; ++player) {
-            std::string prefix = player ? "player2" : "player1";
-            Value const* x = nullptr;
-            Value const* y = nullptr;
-            Value const* r = nullptr;
-            if (auto p = item.find(player ? "p2" : "p1")) {
-                x = p->find("x");
-                y = p->find("y");
-                r = p->find("r");
-            }
-            if (!x) x = item.find((prefix + "X").c_str());
-            if (!y) y = item.find((prefix + "Y").c_str());
-            if (!x || !y || x->number == 0 || y->number == 0) continue;
-            out.push_back({int(frame->number), player, float(x->number), float(y->number), r ? float(r->number) : 0.f});
-        }
-    }
-}
-
-inline bool readGdr1(std::string const& data, std::vector<RawInput>& out, double& framerate, std::vector<Fix>& fixes) {
+inline bool readGdr1(std::string const& data, std::vector<RawInput>& out, double& framerate) {
     Value root;
     Reader r{data};
     r.space();
@@ -200,7 +175,6 @@ inline bool readGdr1(std::string const& data, std::vector<RawInput>& out, double
     else { r.p = 0; r.pack(root); }
     auto inputs = root.find("inputs");
     if (!r.ok || !inputs) return false;
-    readFixes(root, fixes);
     if (auto f = root.find("framerate")) framerate = f->number;
     for (auto const& item : inputs->items) {
         auto frame = item.find("frame");
@@ -248,8 +222,7 @@ inline bool readGdr2(std::string const& data, std::vector<RawInput>& out, double
 inline bool importReplay(std::string const& data, Macro& macro, int frameShift = -1) {
     std::vector<RawInput> raw;
     double framerate = 240;
-    std::vector<Fix> fixes;
-    bool ok = data.rfind("GDR", 0) == 0 ? readGdr2(data, raw, framerate) : readGdr1(data, raw, framerate, fixes);
+    bool ok = data.rfind("GDR", 0) == 0 ? readGdr2(data, raw, framerate) : readGdr1(data, raw, framerate);
     if (!ok || raw.empty() || !(framerate > 1 && framerate < 100000)) return false;
 
     macro = {};
@@ -260,14 +233,6 @@ inline bool importReplay(std::string const& data, Macro& macro, int frameShift =
     }
     if (macro.inputs.empty()) return false;
     std::stable_sort(macro.inputs.begin(), macro.inputs.end(), [](auto const& a, auto const& b) { return a.step < b.step; });
-    for (auto fix : fixes) {
-        double step = std::round(fix.step * 240.0 / framerate) + frameShift;
-        if (step >= 0 && step < 1e8) {
-            fix.step = int(step);
-            macro.fixes.push_back(fix);
-        }
-    }
-    std::stable_sort(macro.fixes.begin(), macro.fixes.end(), [](auto const& a, auto const& b) { return a.step < b.step; });
     macro.reach = macro.inputs.back().step + 240;
     macro.imported = true;
     return true;
