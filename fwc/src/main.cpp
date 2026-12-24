@@ -46,13 +46,11 @@ struct Saved {
     PlayerState player1, player2;
 };
 
-// while the bot works the game always advances in equal portions (2 physics steps),
-// so lag or screen refresh rate cannot change the physics between attempts
-constexpr float CHUNK = 1.f / 120.f;
 constexpr uint64_t SEED = 1; // same random triggers in every attempt
 
 struct Bot {
-    float waiting = 0.f;     // game time not yet simulated
+    fwc::Fix sample[2] = {{-1, 0, 0, 0, 0}, {-1, 1, 0, 0, 0}}; // players at the start of the step
+    size_t fix = 0;            // next position fix
     bool clickBetween = false; // the player's own "click between steps" setting
     Mode mode = Mode::Idle;
     fwc::Macro saved;       // the macro of the current level
@@ -133,6 +131,37 @@ void press(GJBaseGameLayer* layer, bool down, int button, bool player1) {
     g.injecting = false;
 }
 
+bool clickFixOn() { return Mod::get()->getSavedValue<bool>("click-fix", true); }
+
+fwc::Fix sampleOf(PlayerObject* p, int player) {
+    return {g.step, player, p->m_position.x, p->m_position.y, p->getRotation(), p->m_yVelocity,
+            p->m_platformerXVelocity, true};
+}
+
+// Corrects a small drift right before a click. A click is a corner of the wave trail
+// anyway, so nothing bends in the middle of a line.
+void applyFixes(PlayerObject* p1, PlayerObject* p2) {
+    bool analyzing = g.mode == Mode::Analyze;
+    int shift = analyzing ? g.analyzer.shift() : 0;
+    int limit = analyzing ? g.analyzer.fixLimit() : 1 << 30;
+    auto const& fixes = g.saved.fixes;
+    auto const& inputs = g.saved.inputs;
+    while (g.fix < fixes.size() && fixes[g.fix].step + shift < g.step) ++g.fix;
+    for (; g.fix < fixes.size() && fixes[g.fix].step + shift == g.step; ++g.fix) {
+        auto const& f = fixes[g.fix];
+        auto p = f.player ? p2 : p1;
+        if (!p || p->m_isDead || g.step > limit || !clickFixOn()) continue;
+        // macros of other bots may store every frame: use only the frames with a click
+        if (!analyzing && std::none_of(inputs.begin(), inputs.end(), [](fwc::Input const& i) { return i.step == g.step; }))
+            continue;
+        float dx = f.x - p->m_position.x, dy = f.y - p->m_position.y;
+        if (dx * dx + dy * dy > 20.f * 20.f) continue; // too far off to be a drift
+        p->m_position = ccp(f.x, f.y);
+        p->setPosition(p->m_position);
+        if (f.velocity) p->m_yVelocity = f.yVelocity;
+    }
+}
+
 std::vector<fwc::Input> const& playing() {
     return g.mode == Mode::Analyze ? g.analyzer.inputs() : g.saved.inputs;
 }
@@ -188,17 +217,13 @@ public:
         if (++m_marks > 60) newChunk();
         pos = ccp(pos.x - 6.f, pos.y - 7.f);
         auto c = windowColor(in);
-        ccColor4F color{c.r / 255.f, c.g / 255.f, c.b / 255.f, 1.f};
-
-        // only the outline is drawn, the middle stays empty
-        constexpr int PARTS = 40;
-        constexpr float RADIUS = 10.f;
-        auto at = [&](int i) {
-            float a = i * 6.2831853f / PARTS;
-            return ccp(pos.x + std::cos(a) * RADIUS, pos.y + std::sin(a) * RADIUS);
-        };
-        for (int i = 0; i < PARTS; ++i) m_draw->drawSegment(at(i), at(i + 1), 1.f, color);
-
+        // a "0" as big as the former ring
+        auto zero = CCLabelBMFont::create("0", "bigFont.fnt");
+        float height = static_cast<CCNode*>(zero->getChildren()->objectAtIndex(0))->getContentSize().height;
+        zero->setScale(20.f / height);
+        zero->setColor(c);
+        zero->setPosition(pos);
+        m_draw->addChild(zero);
         if (in.window < 0) return;
         // close clicks would hide each other's numbers, so they take turns in three rows
         m_row = std::fabs(pos.x - m_lastX) < 32.f ? (m_row + 1) % 3 : 0;
@@ -370,6 +395,7 @@ void quietAudio() {
 void finishAnalysis(bool complete) {
     // an analysis that measured nothing must not wipe the windows found before
     if (!g.analyzer.baseline() && fwc::statsOf(g.analyzer.results(), 1).measured > 0) {
+        for (auto& f : g.saved.fixes) f.step = std::max(0, f.step + g.analyzer.shift());
         g.saved.inputs = g.analyzer.results();
         g.saved.imported = false;
         writeMacro();
@@ -426,6 +452,13 @@ class $modify(GJBaseGameLayer) {
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
         if (inLevel && g.mode == Mode::Record) {
             g.take.inputs.push_back({g.step, button, isPlayer1, down});
+            auto& fixes = g.take.fixes;
+            while (!fixes.empty() && fixes.back().step > g.step) fixes.pop_back(); // retried after a checkpoint
+            int index = isPlayer1 ? 0 : 1;
+            auto clicked = isPlayer1 ? m_player1 : m_player2;
+            bool have = std::any_of(fixes.rbegin(), fixes.rend(), [&](fwc::Fix const& f) { return f.step == g.step && f.player == index; });
+            if (!have && clicked && !clicked->m_isDead)
+                fixes.push_back(g.sample[index].step == g.step ? g.sample[index] : sampleOf(clicked, index));
             auto player = isPlayer1 ? m_player1 : m_player2;
             if (auto t = trail(); t && player && overlayOn()) t->mark(player->getPosition(), g.take.inputs.back());
         }
@@ -435,7 +468,12 @@ class $modify(GJBaseGameLayer) {
         if (static_cast<GJBaseGameLayer*>(PlayLayer::get()) != this || isHalfTick)
             return GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
 
+        if (g.mode == Mode::Record) {
+            if (m_player1) g.sample[0] = sampleOf(m_player1, 0);
+            if (m_player2) g.sample[1] = sampleOf(m_player2, 1);
+        }
         if (g.mode == Mode::Play || g.mode == Mode::Analyze) {
+            applyFixes(m_player1, m_gameState.m_isDualMode ? m_player2 : nullptr);
             auto const& list = playing();
             while (g.cursor < list.size() && list[g.cursor].step <= g.step) {
                 auto const& in = list[g.cursor++];
@@ -464,15 +502,7 @@ class $modify(GJBaseGameLayer) {
         m_clickBetweenSteps = g.mode == Mode::Idle && g.clickBetween;
 
         if (g.mode != Mode::Analyze) {
-            if (g.mode == Mode::Idle) {
-                GJBaseGameLayer::update(dt);
-            } else {
-                g.waiting = std::min(g.waiting + dt, CHUNK * 12); // after a long lag, slow down instead
-                while (g.waiting >= CHUNK) {
-                    g.waiting -= CHUNK;
-                    GJBaseGameLayer::update(CHUNK);
-                }
-            }
+            GJBaseGameLayer::update(dt);
             if (auto o = overlay()) o->refresh();
             return;
         }
@@ -491,7 +521,7 @@ class $modify(GJBaseGameLayer) {
                 g.trialReady = true;
             }
             int before = g.step;
-            GJBaseGameLayer::update(CHUNK);
+            GJBaseGameLayer::update(1.f / 60.f);
 
             int target = g.analyzer.target();
             bool failed = g.died && g.deathStep < target;
@@ -542,9 +572,6 @@ class $modify(FWCPlayLayer, PlayLayer) {
         PlayLayer::resetLevel(); // may load a practice checkpoint and change g.step
         m_isTestMode = test;
         if (g.mode != Mode::Idle) {
-            // every attempt starts from exactly the same state
-            m_extraDelta = 0;
-            g.waiting = 0.f;
             m_randomSeed = SEED;
             GameToolbox::fast_srand(SEED);
         }
@@ -569,6 +596,11 @@ class $modify(FWCPlayLayer, PlayLayer) {
         }
 
         g.cursor = 0;
+        g.fix = 0;
+        g.sample[0].step = g.sample[1].step = -1;
+        // position fixes made after the point where the attempt restarts are gone
+        while (!g.take.fixes.empty() && g.take.fixes.back().step >= g.step && (g.loadedCheckpoint || g.step == 0))
+            g.take.fixes.pop_back();
         g.marked = 0;
         while (g.marked < g.saved.inputs.size() && g.saved.inputs[g.marked].step < g.step) ++g.marked;
         if (g.mode != Mode::Analyze)
@@ -838,7 +870,8 @@ class FWCPopup : public Popup {
 
         add("My macros", {95, 108}, menu_selector(FWCPopup::onList));
         add("Import file", {245, 108}, menu_selector(FWCPopup::onImport));
-        add("Sounds on/off", {170, 42}, menu_selector(FWCPopup::onSounds));
+        add("Sounds on/off", {95, 40}, menu_selector(FWCPopup::onSounds));
+        add("Click fix on/off", {245, 40}, menu_selector(FWCPopup::onClickFix));
         add("-", {95, 66}, menu_selector(FWCPopup::onSlower));
         add("+", {245, 66}, menu_selector(FWCPopup::onFaster));
         m_speed = CCLabelBMFont::create("", "bigFont.fnt");
@@ -922,6 +955,10 @@ class FWCPopup : public Popup {
         } else {
             leaveTo(Mode::Idle);
         }
+    }
+    void onClickFix(CCObject*) {
+        Mod::get()->setSavedValue<bool>("click-fix", !clickFixOn());
+        Notification::create(clickFixOn() ? "Click fix on" : "Click fix off")->show();
     }
     void onSounds(CCObject*) {
         Mod::get()->setSavedValue<bool>("sounds", !soundsOn());

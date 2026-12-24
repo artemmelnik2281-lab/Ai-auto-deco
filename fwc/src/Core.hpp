@@ -18,16 +18,33 @@ struct Input {
     bool more = false;  // the search stopped early: the window is at least this big
 };
 
+// where a player was at the start of a physics step: the replay is put back there
+struct Fix {
+    int step;
+    int player;          // 0 or 1
+    float x, y, rotation;
+    double yVelocity = 0, xVelocity = 0;
+    bool velocity = false; // macros of other bots may have positions only
+};
+
 struct Macro {
     int reach = 0;  // last step of the recorded attempt
     bool imported = false; // made by another bot, the frame offset is not confirmed yet
     std::vector<Input> inputs;
+    std::vector<Fix> fixes; // sorted by step
 
     std::string save() const {
         std::ostringstream out;
         out << (imported ? "FWC2 " : "FWC1 ") << reach << '\n';
         for (auto const& i : inputs)
             out << i.step << ' ' << i.button << ' ' << i.player1 << ' ' << i.down << ' ' << i.window << ' ' << i.more << '\n';
+        if (!fixes.empty()) {
+            out << "FIX\n";
+            out.precision(17);
+            for (auto const& f : fixes)
+                out << f.step << ' ' << f.player << ' ' << f.x << ' ' << f.y << ' ' << f.rotation << ' '
+                    << f.yVelocity << ' ' << f.xVelocity << ' ' << f.velocity << '\n';
+        }
         return out.str();
     }
     static Macro load(std::string const& text) {
@@ -38,6 +55,13 @@ struct Macro {
         m.imported = magic == "FWC2";
         Input i{};
         while (in >> i.step >> i.button >> i.player1 >> i.down >> i.window >> i.more) m.inputs.push_back(i);
+        in.clear(); // the inputs end where the next word is not a number
+        std::string section;
+        if (in >> section && section == "FIX") {
+            Fix f{};
+            while (in >> f.step >> f.player >> f.x >> f.y >> f.rotation >> f.yVelocity >> f.xVelocity >> f.velocity)
+                m.fixes.push_back(f);
+        }
         std::stable_sort(m.inputs.begin(), m.inputs.end(), [](auto const& a, auto const& b) { return a.step < b.step; });
         return m;
     }
@@ -57,6 +81,8 @@ public:
         m_baseline = true;
         m_reach = macro.reach;
         m_done = m_base.empty();
+        m_fixed = !macro.fixes.empty();
+        m_check = false;
         m_imported = macro.imported;
         m_try = 0;
         m_bestReach = -1;
@@ -78,6 +104,15 @@ public:
         return m_baseline || m_base.empty() ? 0.f : float(m_index) / float(m_base.size());
     }
 
+    // position fixes are applied up to this step: after the moved input the game runs on its own
+    int fixLimit() const {
+        if (m_done || m_baseline) return 1 << 30;
+        int step = m_base[m_index].step;
+        return std::min(step, step + m_offset);
+    }
+    // by how many steps the whole macro was moved
+    int shift() const { return m_baseline ? m_shift : m_bestShift; }
+
     // survived: reached target() or finished the level. step: where it ended.
     void report(bool survived, int step) {
         if (m_done) return;
@@ -96,6 +131,15 @@ public:
             m_reach = m_bestReach + (survived ? 0 : m_bestShift);
             beginInput();
             return;
+        }
+        if (m_check) {
+            m_check = false;
+            // if the unchanged input already dies without fixes, its window cannot be measured
+            if (!survived) {
+                ++m_index;
+                return beginInput();
+            }
+            return search();
         }
         if (survived) (m_offset < 0 ? m_low : m_high) = m_offset;
         int next = m_offset < 0 ? m_offset - 1 : m_offset + 1;
@@ -148,6 +192,14 @@ private:
         }
         m_low = m_high = 0;
         m_limited = false;
+        if (m_fixed) {
+            m_check = true;
+            return prepare(0);
+        }
+        search();
+    }
+
+    void search() {
         if (allowed(-1)) return prepare(-1);
         if (allowed(1)) return prepare(1);
         m_limited = true;
@@ -169,6 +221,7 @@ private:
     int m_offset = 0, m_low = 0, m_high = 0, m_target = 0;
     int m_horizon = 120, m_max = 12, m_reach = 0;
     bool m_baseline = true, m_done = true, m_limited = false, m_imported = false;
+    bool m_fixed = false, m_check = false;
     int m_try = 0, m_shift = 0, m_bestShift = 0, m_bestReach = -1;
 };
 
