@@ -7,8 +7,8 @@
         "ios": "2.2081"
     },
     "id": "autodeco.fwc",
-    "name": "Frame Window Counter",
-    "version": "v1.10.0",
+    "name": "XL4D Counter",
+    "version": "v2.0.0",
     "developer": "you",
     "description": "Record a macro, replay it and measure the frame window of every click and release.",
     "resources": {

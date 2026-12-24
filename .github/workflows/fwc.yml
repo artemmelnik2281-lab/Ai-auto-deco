@@ -1,4 +1,4 @@
-name: Build FWC
+name: Build XL4D
 on:
   workflow_dispatch:
   push:
@@ -33,5 +33,5 @@ jobs:
         id: build
       - uses: actions/upload-artifact@v4
         with:
-          name: FrameWindowCounter
+          name: XL4DCounter
           path: ${{ steps.build.outputs.build-output }}

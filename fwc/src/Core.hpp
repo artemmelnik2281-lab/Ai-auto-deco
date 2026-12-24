@@ -69,7 +69,9 @@ struct Macro {
 
 // Replays the macro again and again, moving one input at a time.
 //   1. baseline: the unchanged macro, to see how far it survives
-//   2. for every input: 1, 2, 3... steps earlier until a fail, then later until a fail
+//   2. for every input, earlier and then later: offsets 1, 2, 3, 4, then the limit of
+//      the search, and a halving search between the last pass and the first fail
+//   3. a very small window is confirmed by replaying the unchanged input
 class Analyzer {
 public:
     void start(Macro const& macro, int horizon, int maxOffset) {
@@ -81,7 +83,6 @@ public:
         m_baseline = true;
         m_reach = macro.reach;
         m_done = m_base.empty();
-        m_fixed = !macro.fixes.empty();
         m_check = false;
         m_imported = macro.imported;
         m_try = 0;
@@ -134,19 +135,18 @@ public:
         }
         if (m_check) {
             m_check = false;
-            // if the unchanged input already dies without fixes, its window cannot be measured
-            if (!survived) {
-                ++m_index;
-                return beginInput();
-            }
-            return search();
+            // if the unchanged input dies too, the small window was not caused by this input
+            return commit(survived);
         }
-        if (survived) (m_offset < 0 ? m_low : m_high) = m_offset;
-        int next = m_offset < 0 ? m_offset - 1 : m_offset + 1;
-        if (survived && allowed(next)) return prepare(next);
-        if (survived) m_limited = true; // never saw a fail on this side
-        if (m_offset < 0 && allowed(1)) return prepare(1);
-        finishInput();
+        int tried = std::abs(m_offset);
+        (survived ? m_good : m_bad) = tried;
+        if (!m_bad) {
+            if (m_good < m_limit) return probe(m_good < 4 ? m_good + 1 : m_limit);
+            m_limited = true; // never saw a fail on this side
+            return endSide();
+        }
+        if (m_bad - m_good > 1) return probe((m_good + m_bad) / 2);
+        endSide();
     }
 
 private:
@@ -192,26 +192,39 @@ private:
         }
         m_low = m_high = 0;
         m_limited = false;
-        if (m_fixed) {
+        startSide(-1);
+    }
+
+    void startSide(int direction) {
+        m_direction = direction;
+        m_good = m_bad = m_limit = 0;
+        while (allowed(direction * (m_limit + 1))) ++m_limit;
+        if (m_limit) return probe(1);
+        m_limited = true;
+        endSide();
+    }
+
+    void probe(int distance) { prepare(m_direction * distance); }
+
+    void endSide() {
+        if (m_direction < 0) {
+            m_low = -m_good;
+            return startSide(1);
+        }
+        m_high = m_good;
+        if (m_high - m_low + 1 <= 3) {
             m_check = true;
             return prepare(0);
         }
-        search();
+        commit(true);
     }
 
-    void search() {
-        if (allowed(-1)) return prepare(-1);
-        if (allowed(1)) return prepare(1);
-        m_limited = true;
-        finishInput();
-    }
-
-    void finishInput() {
-        auto& in = m_base[m_index];
-        // a side that stopped without trying a failing offset leaves only a lower bound
-        bool lowBound = !allowed(m_low - 1), highBound = !allowed(m_high + 1);
-        in.window = m_high - m_low + 1;
-        in.more = m_limited || lowBound || highBound;
+    void commit(bool valid) {
+        if (valid) {
+            auto& in = m_base[m_index];
+            in.window = m_high - m_low + 1;
+            in.more = m_limited;
+        }
         ++m_index;
         beginInput();
     }
@@ -221,7 +234,8 @@ private:
     int m_offset = 0, m_low = 0, m_high = 0, m_target = 0;
     int m_horizon = 120, m_max = 12, m_reach = 0;
     bool m_baseline = true, m_done = true, m_limited = false, m_imported = false;
-    bool m_fixed = false, m_check = false;
+    bool m_check = false;
+    int m_direction = -1, m_good = 0, m_bad = 0, m_limit = 0;
     int m_try = 0, m_shift = 0, m_bestShift = 0, m_bestReach = -1;
 };
 

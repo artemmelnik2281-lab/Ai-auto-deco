@@ -314,7 +314,7 @@ public:
         m_hz = make("bigFont.fnt", .32f, {6, y - 14}, {0, .5f});
         m_top = make("bigFont.fnt", .42f, {size.width / 2, size.height - 10}, {.5f, .5f});
         m_name = make("chatFont.fnt", .45f, {size.width / 2, size.height - 23}, {.5f, .5f});
-        m_name->setString("Frame Window Counter");
+        m_name->setString("XL4D Counter");
         m_name->setOpacity(130);
         m_bottom = make("bigFont.fnt", .36f, {6, 6}, {0, 0});
         m_mode = make("chatFont.fnt", .55f, {size.width - 40, size.height - 10}, {1, .5f});
@@ -325,10 +325,15 @@ public:
     void refresh() {
         // the analysis panel is shown even when the counter is turned off
         bool analyzing = g.mode == Mode::Analyze;
-        this->setVisible(overlayOn() || analyzing);
+        bool counter = g.mode == Mode::Play && overlayOn();
         auto pl = PlayLayer::get();
+        // nothing is shown until a macro is played (recording only has a small mark)
+        this->setVisible(analyzing || counter || g.mode == Mode::Record);
         m_panel->setVisible(analyzing);
-        if ((!overlayOn() && !analyzing) || !pl) return;
+        for (auto label : m_bins) label->setVisible(counter);
+        for (auto label : {m_ms, m_hz, m_top, m_name, m_bottom}) label->setVisible(counter);
+        m_mode->setVisible(!analyzing);
+        if (!pl) return;
         if (analyzing) {
             float done = g.analyzer.progress();
             m_percent->setString(fmt::format("{:.1f}%", done * 100.f).c_str());
@@ -340,9 +345,7 @@ public:
 
         std::string mode;
         if (g.mode == Mode::Record) mode = fmt::format("REC {}", g.take.inputs.size());
-        if (g.mode == Mode::Play) mode = "BOT";
-        if (g.mode != Mode::Analyze && !g.saved.inputs.empty() && fwc::statsOf(g.saved.inputs, 1).measured == 0)
-            mode += "  not analyzed: FWC > Analyze";
+        if (g.mode == Mode::Play && fwc::statsOf(g.saved.inputs, 1).measured == 0) mode = "not analyzed: XL4D > Analyze";
         if (speed() != 1.f && g.mode != Mode::Analyze) mode += fmt::format("  x{:g}", speed());
         m_mode->setString(mode.c_str());
 
@@ -418,6 +421,8 @@ void startMode(Mode mode) {
     g.mode = mode;
     g.trialReady = false;
     g.take = {};
+    // the level is not drawn while it is analysed: every frame goes into the simulation
+    if (pl->m_objectLayer) pl->m_objectLayer->setVisible(mode != Mode::Analyze);
     if (mode == Mode::Record) g.takeBest = 0;
     if (mode == Mode::Play || mode == Mode::Analyze) g.safe = true;
     if (mode == Mode::Play || mode == Mode::Analyze)
@@ -482,7 +487,7 @@ class $modify(GJBaseGameLayer) {
         }
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
         // rings and sounds for measured inputs of the saved macro
-        if (g.mode == Mode::Play || g.mode == Mode::Idle) {
+        if (g.mode == Mode::Play) {
             while (g.marked < g.saved.inputs.size() && g.saved.inputs[g.marked].step <= g.step) {
                 auto const& in = g.saved.inputs[g.marked++];
                 auto player = in.player1 ? m_player1 : m_player2;
@@ -509,7 +514,7 @@ class $modify(GJBaseGameLayer) {
 
         // run as many attempts as fit into one screen frame
         using clock = std::chrono::steady_clock;
-        auto until = clock::now() + std::chrono::milliseconds(25);
+        auto until = clock::now() + std::chrono::milliseconds(80);
         while (g.mode == Mode::Analyze && clock::now() < until) {
             if (g.analyzer.done()) {
                 finishAnalysis(true);
@@ -557,6 +562,7 @@ class $modify(FWCPlayLayer, PlayLayer) {
         }
         auto o = Overlay::create();
         o->setID("overlay"_spr);
+        o->setVisible(false);
         this->addChild(o, 1000);
         return true;
     }
@@ -737,7 +743,7 @@ std::vector<std::filesystem::path> macroFiles() {
 bool useMacro(std::filesystem::path const& path) {
     fwc::Macro macro;
     if (!readMacroFile(path, macro)) {
-        FLAlertLayer::create("FWC", "This file is not a supported macro.\n(.gdr, .gdr.json, .gdr2, .fwc)", "OK")->show();
+        FLAlertLayer::create("XL4D", "This file is not a supported macro.\n(.gdr, .gdr.json, .gdr2, .fwc)", "OK")->show();
         return false;
     }
     commitTake();
@@ -836,64 +842,149 @@ class FWCPopup : public Popup {
     async::TaskHolder<file::PickResult> m_picker;
     CCLabelBMFont* m_speed = nullptr;
 
-    void showSpeed() { m_speed->setString(fmt::format("Speed x{:g}", speed()).c_str()); }
+    CCNode* m_content = nullptr;
+    CCMenu* m_tiles = nullptr;
+
     void stepSpeed(int dir) {
         int n = std::size(SPEEDS), i = 0;
         for (int k = 1; k < n; ++k)
             if (std::fabs(SPEEDS[k] - speed()) < std::fabs(SPEEDS[i] - speed())) i = k;
         Mod::get()->setSavedValue<double>("speed", SPEEDS[std::clamp(i + dir, 0, n - 1)]);
-        showSpeed();
+        rebuild();
     }
     void onSlower(CCObject*) { stepSpeed(-1); }
     void onFaster(CCObject*) { stepSpeed(1); }
 
-    bool setup(PauseLayer* pause) {
-        if (!Popup::init(340.f, 300.f)) return false;
-        m_pause = pause;
-        this->setTitle("Frame Window Counter");
-
-        auto inputs = g.saved.inputs.size();
-        auto st = fwc::statsOf(g.saved.inputs, setting("tight"));
-        auto info = inputs ? fmt::format("Macro: {} inputs, {:.1f}s, measured: {}", inputs, g.saved.reach / 240.f, st.measured)
-                           : std::string("No macro yet: press Record and play");
-        auto label = CCLabelBMFont::create(info.c_str(), "chatFont.fnt");
-        label->setScale(.7f);
-        label->setPosition({170, 252});
-        m_mainLayer->addChild(label);
-
-        add("Record", {95, 216}, menu_selector(FWCPopup::onRecord));
-        add("Play macro", {245, 216}, menu_selector(FWCPopup::onPlay));
-        add("Analyze", {95, 180}, menu_selector(FWCPopup::onAnalyze));
-        add("Stop", {245, 180}, menu_selector(FWCPopup::onStop));
-        add("Overlay on/off", {95, 144}, menu_selector(FWCPopup::onOverlay));
-        add("Export list", {245, 144}, menu_selector(FWCPopup::onExport));
-
-        add("My macros", {95, 108}, menu_selector(FWCPopup::onList));
-        add("Import file", {245, 108}, menu_selector(FWCPopup::onImport));
-        add("Sounds on/off", {95, 40}, menu_selector(FWCPopup::onSounds));
-        add("Click fix on/off", {245, 40}, menu_selector(FWCPopup::onClickFix));
-        add("-", {95, 66}, menu_selector(FWCPopup::onSlower));
-        add("+", {245, 66}, menu_selector(FWCPopup::onFaster));
-        m_speed = CCLabelBMFont::create("", "bigFont.fnt");
-        m_speed->setScale(.45f);
-        m_speed->setPosition({170, 66});
-        m_mainLayer->addChild(m_speed);
-        showSpeed();
-
-        auto note = CCLabelBMFont::create("Turn off Click Between Frames / Steps and noclip", "chatFont.fnt");
-        note->setScale(.55f);
-        note->setOpacity(170);
-        note->setPosition({170, 16});
-        m_mainLayer->addChild(note);
-        return true;
+    static CCDrawNode* rect(float w, float h, ccColor4F color) {
+        auto node = CCDrawNode::create();
+        CCPoint corners[4] = {{0, 0}, {w, 0}, {w, h}, {0, h}};
+        node->drawPolygon(corners, 4, color, 0.f, color);
+        return node;
     }
 
-    void add(char const* text, CCPoint pos, SEL_MenuHandler handler) {
-        auto sprite = ButtonSprite::create(text);
-        sprite->setScale(.7f);
-        auto button = CCMenuItemSpriteExtra::create(sprite, this, handler);
-        button->setPosition(m_buttonMenu->convertToNodeSpace(m_mainLayer->convertToWorldSpace(pos)));
-        m_buttonMenu->addChild(button);
+    static constexpr ccColor4F CARD = {0.085f, 0.095f, 0.15f, 1.f};
+    static constexpr ccColor4F ACTIVE = {0.10f, 0.33f, 0.36f, 1.f};
+
+    void box(CCPoint pos, float w, float h, ccColor4F color) {
+        auto node = rect(w, h, color);
+        node->setPosition(pos);
+        m_content->addChild(node);
+    }
+
+    CCLabelBMFont* text(CCNode* parent, std::string const& value, char const* font, float scale, CCPoint pos,
+                        float anchorX = 0.f, float maxWidth = 0.f) {
+        auto label = CCLabelBMFont::create(value.c_str(), font);
+        label->setScale(scale);
+        label->setAnchorPoint({anchorX, .5f});
+        label->setPosition(pos);
+        if (maxWidth > 0) label->limitLabelWidth(maxWidth, scale, .1f);
+        parent->addChild(label);
+        return label;
+    }
+
+    // a card with a title and a hint under it; an empty hint makes a small centred button
+    void tile(char const* title, char const* hint, CCPoint pos, float w, float h, SEL_MenuHandler handler,
+              bool active = false) {
+        auto node = CCNode::create();
+        node->setContentSize({w, h});
+        node->addChild(rect(w, h, active ? ACTIVE : CARD));
+        if (*hint) {
+            text(node, title, "bigFont.fnt", .36f, {9, h - 13}, 0.f, w - 16);
+            auto sub = text(node, hint, "chatFont.fnt", .45f, {9, 10}, 0.f, w - 16);
+            sub->setOpacity(150);
+        } else {
+            text(node, title, "bigFont.fnt", .3f, {w / 2, h / 2 + 1}, .5f, w - 8);
+        }
+        auto item = CCMenuItemSpriteExtra::create(node, this, handler);
+        item->setPosition({pos.x + w / 2, pos.y + h / 2});
+        m_tiles->addChild(item);
+    }
+
+    void build() {
+        m_content->removeAllChildren();
+        m_tiles->removeAllChildren();
+        auto const& inputs = g.saved.inputs;
+        int counted = 0, windows[10] = {};
+        for (auto const& in : inputs) {
+            int bin = fwc::binOf(in);
+            if (bin < 0) continue;
+            ++counted;
+            ++windows[std::min(in.window, 9)];
+        }
+
+        box({0, 0}, 420, 280, {0.045f, 0.05f, 0.085f, 0.98f});
+        box({14, 236}, 34, 34, {0.10f, 0.45f, 0.50f, 1.f});
+        text(m_content, "XL", "bigFont.fnt", .5f, {31, 254}, .5f);
+        text(m_content, "XL4D COUNTER", "bigFont.fnt", .5f, {56, 261}, 0.f, 190);
+        text(m_content, "any level length | 240 FPS", "chatFont.fnt", .5f, {56, 244})->setOpacity(150);
+        auto pl = PlayLayer::get();
+        std::string name = pl ? std::string(pl->m_level->m_levelName.c_str()) : "";
+        text(m_content, name, "bigFont.fnt", .35f, {374, 261}, 1.f, 110);
+        text(m_content, fmt::format("{} clicks", inputs.size()), "chatFont.fnt", .5f, {374, 244}, 1.f)->setOpacity(150);
+
+        tile("RECORD", "play it from the start", {14, 188}, 130, 40, menu_selector(FWCPopup::onRecord), g.mode == Mode::Record);
+        tile("ANALYZE", "measures every click", {149, 188}, 130, 40, menu_selector(FWCPopup::onAnalyze));
+        tile("PLAYBACK", "counter, marks, sounds", {14, 145}, 130, 40, menu_selector(FWCPopup::onPlay), g.mode == Mode::Play);
+        tile("STOP", "turn the bot off", {149, 145}, 130, 40, menu_selector(FWCPopup::onStop));
+        tile("MY MACROS", "load a saved one", {14, 102}, 130, 40, menu_selector(FWCPopup::onList));
+        tile("IMPORT", "macros of xdBot", {149, 102}, 130, 40, menu_selector(FWCPopup::onImport));
+        tile("EXPORT", "list of frame windows", {14, 59}, 130, 40, menu_selector(FWCPopup::onExport));
+        tile("SETTINGS", "search range and more", {149, 59}, 130, 40, menu_selector(FWCPopup::onSettings));
+
+        // frame window chart
+        box({284, 59}, 122, 169, CARD);
+        text(m_content, "FRAME WINDOWS", "bigFont.fnt", .27f, {292, 217});
+        int const values[7] = {windows[1], windows[2], windows[3], windows[4], windows[5] + windows[6],
+                               windows[7] + windows[8], windows[9]};
+        char const* const names[7] = {"1", "2", "3", "4", "5-6", "7-8", "9+"};
+        ccColor4F const colors[7] = {{1.f, .31f, .51f, 1.f}, {1.f, .41f, .24f, 1.f}, {1.f, .69f, .24f, 1.f},
+                                     {1.f, .92f, .31f, 1.f}, {.37f, .90f, .47f, 1.f}, {.27f, .86f, .94f, 1.f},
+                                     {.63f, .55f, 1.f, 1.f}};
+        int top = 1;
+        for (int value : values) top = std::max(top, value);
+        for (int i = 0; i < 7; ++i) {
+            float y = 194 - i * 21;
+            text(m_content, names[i], "bigFont.fnt", .26f, {310, y}, 1.f);
+            box({315, y - 3}, 62, 6, {0.16f, 0.18f, 0.26f, 1.f});
+            if (values[i]) box({315, y - 3}, std::max(2.f, 62.f * values[i] / top), 6, colors[i]);
+            text(m_content, std::to_string(values[i]), "bigFont.fnt", .26f, {401, y}, 1.f, 22);
+        }
+
+        box({14, 36}, 392, 18, {0.11f, 0.13f, 0.21f, 1.f});
+        auto status = inputs.empty() ? std::string("No macro yet: press RECORD and play")
+                                     : fmt::format("{} of {} clicks counted", counted, inputs.size());
+        text(m_content, status, "chatFont.fnt", .55f, {210, 45}, .5f);
+
+        auto onOff = [](char const* what, bool on) { return fmt::format("{}: {}", what, on ? "on" : "off"); };
+        tile(onOff("Overlay", overlayOn()).c_str(), "", {14, 9}, 82, 21, menu_selector(FWCPopup::onOverlay));
+        tile(onOff("Sounds", soundsOn()).c_str(), "", {100, 9}, 82, 21, menu_selector(FWCPopup::onSounds));
+        tile(onOff("Click fix", clickFixOn()).c_str(), "", {186, 9}, 92, 21, menu_selector(FWCPopup::onClickFix));
+        tile("-", "", {284, 9}, 30, 21, menu_selector(FWCPopup::onSlower));
+        text(m_content, fmt::format("x{:g}", speed()), "bigFont.fnt", .35f, {345, 20}, .5f);
+        tile("+", "", {376, 9}, 30, 21, menu_selector(FWCPopup::onFaster));
+    }
+
+    // rebuilt on the next frame, after the pressed button is done with its animation
+    void rebuild() {
+        Ref<FWCPopup> self = this;
+        queueInMainThread([self] { self->build(); });
+    }
+
+    bool setup(PauseLayer* pause) {
+        if (!Popup::init(420.f, 280.f)) return false;
+        m_pause = pause;
+        if (m_bgSprite) m_bgSprite->setVisible(false);
+        m_content = CCNode::create();
+        m_mainLayer->addChild(m_content, 1);
+        m_tiles = CCMenu::create();
+        m_tiles->setPosition({0, 0});
+        m_mainLayer->addChild(m_tiles, 2);
+        if (m_closeBtn) {
+            m_closeBtn->setPosition(m_buttonMenu->convertToNodeSpace(m_mainLayer->convertToWorldSpace({396, 254})));
+            m_buttonMenu->setZOrder(3);
+        }
+        build();
+        return true;
     }
 
     void leaveTo(Mode mode) {
@@ -908,7 +999,7 @@ class FWCPopup : public Popup {
 
     bool needMacro() {
         if (!g.saved.inputs.empty()) return false;
-        FLAlertLayer::create("FWC", "Record a macro on this level first.", "OK")->show();
+        FLAlertLayer::create("XL4D", "Record a macro on this level first.", "OK")->show();
         return true;
     }
 
@@ -924,7 +1015,7 @@ class FWCPopup : public Popup {
             auto source = std::move(result).unwrap().value();
             fwc::Macro check;
             if (!readMacroFile(source, check)) {
-                FLAlertLayer::create("FWC", "This file is not a supported macro.\n(.gdr, .gdr.json, .gdr2, .fwc)", "OK")->show();
+                FLAlertLayer::create("XL4D", "This file is not a supported macro.\n(.gdr, .gdr.json, .gdr2, .fwc)", "OK")->show();
                 return;
             }
             // keep a copy in the macros folder, do not overwrite older files
@@ -935,7 +1026,7 @@ class FWCPopup : public Popup {
                 target = macroDir() / (std::to_string(n) + "-" + utf8(name));
             std::filesystem::copy_file(source, target, ec);
             if (ec) {
-                FLAlertLayer::create("FWC", "Could not copy the file.", "OK")->show();
+                FLAlertLayer::create("XL4D", "Could not copy the file.", "OK")->show();
                 return;
             }
             if (PlayLayer::get()) useMacro(target);
@@ -956,19 +1047,20 @@ class FWCPopup : public Popup {
             leaveTo(Mode::Idle);
         }
     }
+    void onSettings(CCObject*) { openSettingsPopup(Mod::get()); }
     void onClickFix(CCObject*) {
         Mod::get()->setSavedValue<bool>("click-fix", !clickFixOn());
-        Notification::create(clickFixOn() ? "Click fix on" : "Click fix off")->show();
+        rebuild();
     }
     void onSounds(CCObject*) {
         Mod::get()->setSavedValue<bool>("sounds", !soundsOn());
-        Notification::create(soundsOn() ? "Sounds on" : "Sounds off")->show();
+        rebuild();
     }
     void onOverlay(CCObject*) {
         Mod::get()->setSavedValue<bool>("overlay", !overlayOn());
         if (auto t = trail()) t->setVisible(overlayOn());
         if (auto o = overlay()) o->refresh();
-        Notification::create(overlayOn() ? "Overlay on" : "Overlay off")->show();
+        rebuild();
     }
     void onExport(CCObject*) {
         if (needMacro()) return;
@@ -979,7 +1071,7 @@ class FWCPopup : public Popup {
         auto path = macroPath(PlayLayer::get()->m_level);
         path.replace_extension(".txt");
         auto res = file::writeString(path, text);
-        FLAlertLayer::create("FWC", res.isOk() ? fmt::format("Saved to\n{}", path.filename().string()) : "Could not save", "OK")->show();
+        FLAlertLayer::create("XL4D", res.isOk() ? fmt::format("Saved to\n{}", path.filename().string()) : "Could not save", "OK")->show();
     }
 
 public:
@@ -999,7 +1091,7 @@ class $modify(FWCPauseLayer, PauseLayer) {
         PauseLayer::customSetup();
         auto menu = this->getChildByID("right-button-menu");
         if (!menu) return;
-        auto sprite = ButtonSprite::create("FWC");
+        auto sprite = ButtonSprite::create("XL4D");
         sprite->setScale(.6f);
         auto button = CCMenuItemSpriteExtra::create(sprite, this, menu_selector(FWCPauseLayer::onFWC));
         button->setID("fwc-button"_spr);
