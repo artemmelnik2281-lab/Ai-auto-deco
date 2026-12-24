@@ -54,6 +54,7 @@ struct Bot {
     fwc::Analyzer analyzer;
     int step = 0;           // physics steps since the start of the attempt
     size_t cursor = 0;      // next input to replay
+    size_t fix = 0;         // next position fix
     size_t marked = 0;      // next saved input to draw on the path
     bool injecting = false;
     bool safe = false;      // the bot played in this attempt: do not save progress
@@ -124,6 +125,33 @@ void press(GJBaseGameLayer* layer, bool down, int button, bool player1) {
     g.injecting = true;
     layer->handleButton(down, button, player1);
     g.injecting = false;
+}
+
+void recordFix(PlayerObject* p, int player) {
+    if (!p || p->m_isDead) return;
+    g.take.fixes.push_back({g.step, player, p->m_position.x, p->m_position.y, p->getRotation(),
+                            p->m_yVelocity, p->m_platformerXVelocity, true});
+}
+
+// put the players back where they were when the macro was recorded
+void applyFixes(PlayerObject* p1, PlayerObject* p2) {
+    bool analyzing = g.mode == Mode::Analyze;
+    int shift = analyzing ? g.analyzer.shift() : 0;
+    int limit = analyzing ? g.analyzer.fixLimit() : 1 << 30;
+    auto const& fixes = g.saved.fixes;
+    while (g.fix < fixes.size() && fixes[g.fix].step + shift < g.step) ++g.fix;
+    for (; g.fix < fixes.size() && fixes[g.fix].step + shift == g.step; ++g.fix) {
+        auto const& f = fixes[g.fix];
+        auto p = f.player ? p2 : p1;
+        if (!p || p->m_isDead || g.step > limit) continue;
+        p->m_position = ccp(f.x, f.y);
+        p->setPosition(p->m_position);
+        if (f.velocity) {
+            p->setRotation(f.rotation);
+            p->m_yVelocity = f.yVelocity;
+            p->m_platformerXVelocity = f.xVelocity;
+        }
+    }
 }
 
 std::vector<fwc::Input> const& playing() {
@@ -307,11 +335,13 @@ public:
         std::string mode;
         if (g.mode == Mode::Record) mode = fmt::format("REC {}", g.take.inputs.size());
         if (g.mode == Mode::Play) mode = "BOT";
+        if (g.mode != Mode::Analyze && !g.saved.inputs.empty() && fwc::statsOf(g.saved.inputs, 1).measured == 0)
+            mode += "  not analyzed: FWC > Analyze";
         if (speed() != 1.f && g.mode != Mode::Analyze) mode += fmt::format("  x{:g}", speed());
         m_mode->setString(mode.c_str());
 
         auto const& inputs = g.saved.inputs;
-        bool numbers = g.mode != Mode::Analyze && fwc::statsOf(inputs, 1).measured > 0;
+        bool numbers = g.mode != Mode::Analyze;
         auto counts = fwc::binsUpTo(inputs, g.step);
         for (int i = 0; i < fwc::BINS; ++i)
             m_bins[i]->setString(numbers ? fmt::format("{}: {}", fwc::binName(i), counts[i]).c_str() : "");
@@ -357,7 +387,9 @@ void quietAudio() {
 }
 
 void finishAnalysis(bool complete) {
-    if (!g.analyzer.baseline()) {
+    // an analysis that measured nothing must not wipe the windows found before
+    if (!g.analyzer.baseline() && fwc::statsOf(g.analyzer.results(), 1).measured > 0) {
+        for (auto& f : g.saved.fixes) f.step = std::max(0, f.step + g.analyzer.shift());
         g.saved.inputs = g.analyzer.results();
         g.saved.imported = false;
         writeMacro();
@@ -423,7 +455,14 @@ class $modify(GJBaseGameLayer) {
         if (static_cast<GJBaseGameLayer*>(PlayLayer::get()) != this || isHalfTick)
             return GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
 
+        if (g.mode == Mode::Record) {
+            auto& fixes = g.take.fixes;
+            while (!fixes.empty() && fixes.back().step >= g.step) fixes.pop_back(); // retried after a checkpoint
+            recordFix(m_player1, 0);
+            if (m_gameState.m_isDualMode) recordFix(m_player2, 1);
+        }
         if (g.mode == Mode::Play || g.mode == Mode::Analyze) {
+            applyFixes(m_player1, m_gameState.m_isDualMode ? m_player2 : nullptr);
             auto const& list = playing();
             while (g.cursor < list.size() && list[g.cursor].step <= g.step) {
                 auto const& in = list[g.cursor++];
@@ -436,7 +475,7 @@ class $modify(GJBaseGameLayer) {
             while (g.marked < g.saved.inputs.size() && g.saved.inputs[g.marked].step <= g.step) {
                 auto const& in = g.saved.inputs[g.marked++];
                 auto player = in.player1 ? m_player1 : m_player2;
-                if (!player || player->m_isDead || in.window < 0 || in.step != g.step) continue;
+                if (!player || player->m_isDead || in.step != g.step) continue;
                 playWindowSound(in);
                 if (auto t = trail(); t && overlayOn() && (in.down || !in.more)) t->mark(player->getPosition(), in);
             }
@@ -540,6 +579,7 @@ class $modify(FWCPlayLayer, PlayLayer) {
         }
 
         g.cursor = 0;
+        g.fix = 0;
         g.marked = 0;
         while (g.marked < g.saved.inputs.size() && g.saved.inputs[g.marked].step < g.step) ++g.marked;
         if (g.mode != Mode::Analyze)
@@ -584,6 +624,22 @@ class $modify(FWCPlayLayer, PlayLayer) {
         PlayLayer::destroyPlayer(player, object);
         m_isTestMode = test;
         if (player && player->m_isDead) commitTake();
+    }
+
+    void playEndAnimationToPos(CCPoint position) {
+        if (g.mode == Mode::Analyze) {
+            g.completed = true;
+            return;
+        }
+        PlayLayer::playEndAnimationToPos(position);
+    }
+
+    void playPlatformerEndAnimationToPos(CCPoint position, bool instant) {
+        if (g.mode == Mode::Analyze) {
+            g.completed = true;
+            return;
+        }
+        PlayLayer::playPlatformerEndAnimationToPos(position, instant);
     }
 
     void levelComplete() {
