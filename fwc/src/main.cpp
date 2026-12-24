@@ -78,13 +78,13 @@ float speed() {
 
 bool soundsOn() { return Mod::get()->getSavedValue<bool>("sounds", true); }
 
-// 1 frame: metal hit, everything else: the orb sound with its own pitch
+// 1 frame has its own sound, 2 and more share one with a pitch that depends on the window
 void playWindowSound(fwc::Input const& in) {
     // releases that do not matter would only add noise
     if (in.window < 1 || (!in.down && in.more) || !soundsOn()) return;
-    bool metal = in.window == 1 && !in.more;
-    float pitch = metal || (in.more && in.window < 15) ? 1.f : fwc::orbPitch(in.window);
-    auto file = Mod::get()->getResourcesDir() / (metal ? "metal.mp3" : "orb.mp3");
+    bool single = in.window <= 1 && !in.more;
+    float pitch = single || (in.more && in.window < 15) ? 1.f : fwc::orbPitch(in.window);
+    auto file = Mod::get()->getResourcesDir() / (single ? "frame1.wav" : "frame2.wav");
     FMODAudioEngine::sharedEngine()->playEffect(string::pathToString(file), pitch, 0.f, 1.f);
 }
 
@@ -229,7 +229,7 @@ class Overlay : public CCNode {
     CCLabelBMFont* m_bottom = nullptr;
     CCLabelBMFont* m_mode = nullptr;
     CCNode* m_panel = nullptr;
-    CCLayerColor* m_bar = nullptr;
+    CCDrawNode* m_bar = nullptr;
     CCLabelBMFont* m_percent = nullptr;
     CCLabelBMFont* m_detail = nullptr;
 
@@ -237,15 +237,17 @@ class Overlay : public CCNode {
         m_panel = CCNode::create();
         m_panel->setPosition({size.width / 2, size.height / 2});
         this->addChild(m_panel);
-        auto box = [&](ccColor4B color, float w, float h, CCPoint pos) {
-            auto layer = CCLayerColor::create(color, w, h);
-            layer->setPosition(pos);
-            m_panel->addChild(layer);
-            return layer;
+        auto box = [&](ccColor4F color, float w, float h, CCPoint pos) {
+            auto node = CCDrawNode::create();
+            CCPoint corners[4] = {{0, 0}, {w, 0}, {w, h}, {0, h}};
+            node->drawPolygon(corners, 4, color, 0.f, color);
+            node->setPosition(pos);
+            m_panel->addChild(node);
+            return node;
         };
-        box({0, 0, 0, 210}, 260, 110, {-130, -55});
-        box({60, 60, 70, 255}, 220, 14, {-110, -20});
-        m_bar = box({80, 220, 110, 255}, 220, 14, {-110, -20});
+        box({0.f, 0.f, 0.f, .82f}, 260, 110, {-130, -55});
+        box({.24f, .24f, .27f, 1.f}, 220, 14, {-110, -20});
+        m_bar = box({.31f, .86f, .43f, 1.f}, 220, 14, {-110, -20});
         auto text = [&](char const* font, float scale, float y) {
             auto l = CCLabelBMFont::create("", font);
             l->setScale(scale);
@@ -351,8 +353,8 @@ public:
 
 Overlay* overlay() {
     auto pl = PlayLayer::get();
-    if (!pl || !pl->m_uiLayer) return nullptr;
-    return static_cast<Overlay*>(pl->m_uiLayer->getChildByID("overlay"_spr));
+    if (!pl) return nullptr;
+    return static_cast<Overlay*>(pl->getChildByID("overlay"_spr));
 }
 
 // ---------- analysis ----------
@@ -523,11 +525,9 @@ class $modify(FWCPlayLayer, PlayLayer) {
             t->setID("trail"_spr);
             m_objectLayer->addChild(t, 10000);
         }
-        if (m_uiLayer) {
-            auto o = Overlay::create();
-            o->setID("overlay"_spr);
-            m_uiLayer->addChild(o);
-        }
+        auto o = Overlay::create();
+        o->setID("overlay"_spr);
+        this->addChild(o, 1000);
         return true;
     }
 
@@ -864,10 +864,13 @@ class FWCPopup : public Popup {
     }
 
     void leaveTo(Mode mode) {
-        auto pause = m_pause;
+        Ref<PauseLayer> pause = m_pause;
         this->onClose(nullptr);
-        pause->onResume(nullptr);
-        startMode(mode);
+        // continue the level only after this window is completely gone
+        queueInMainThread([pause, mode] {
+            pause->onResume(nullptr);
+            startMode(mode);
+        });
     }
 
     bool needMacro() {
@@ -910,10 +913,12 @@ class FWCPopup : public Popup {
     void onAnalyze(CCObject*) { if (!needMacro()) leaveTo(Mode::Analyze); }
     void onStop(CCObject*) {
         if (g.mode == Mode::Analyze) {
-            auto pause = m_pause;
+            Ref<PauseLayer> pause = m_pause;
             this->onClose(nullptr);
-            pause->onResume(nullptr);
-            finishAnalysis(false);
+            queueInMainThread([pause] {
+                pause->onResume(nullptr);
+                finishAnalysis(false);
+            });
         } else {
             leaveTo(Mode::Idle);
         }
